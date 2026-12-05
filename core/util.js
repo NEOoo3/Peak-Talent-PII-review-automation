@@ -221,5 +221,37 @@
     },
   };
 
+  // ---------- mail headers whose "<…@…>" values are message ids, never e-mail addresses
+
+  const ID_HEADER = /^(?:message-id|in-reply-to|references|resent-message-id|original-message-id|content-id|x-[\w-]*-id|x-[\w-]*message-?id|thread-index|x-gm-message-state)$/i;
+  /**
+   * Is the value at `index` part of a Message-ID / In-Reply-To / References / Content-ID header? Follows folded
+   * header lines back to their header: a line that starts with a space, or one that continues an unclosed "<…".
+   */
+  U.inMessageIdHeader = (text, index) => {
+    let pos = index;
+    for (let hops = 0; hops < 8; hops++) {
+      const ls = text.lastIndexOf('\n', pos - 1) + 1;
+      const le = text.indexOf('\n', ls);
+      const line = text.slice(ls, Math.min(le === -1 ? text.length : le, ls + 300));
+      const m = /^([A-Za-z][\w-]{1,60}):/.exec(line);
+      if (m) return ID_HEADER.test(m[1]);
+      if (ls === 0) return false;
+      const prevStart = text.lastIndexOf('\n', ls - 2) + 1;
+      const prev = text.slice(prevStart, ls - 1);
+      const continues = /^[ \t]/.test(line) || prev.lastIndexOf('<') > prev.lastIndexOf('>') || /=\s*$/.test(prev);
+      if (!continues) return false;
+      pos = ls - 1;
+    }
+    return false;
+  };
+  /** A message id written like an address: in an id header, or Gmail's own "<…@mail.gmail.com>". */
+  U.isMessageId = (text, start, end) => {
+    const v = text.slice(start, end);
+    if (/@mail\.gmail\.com$/i.test(v) && text[start - 1] === '<') return true;
+    if (/@mail\.gmail\.com$/i.test(v) && /<[^>\s]*$/.test(text.slice(Math.max(0, start - 120), start))) return true;
+    return U.inMessageIdHeader(text, start);
+  };
+
   P.util = U;
 })(globalThis);

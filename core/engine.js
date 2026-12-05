@@ -259,15 +259,28 @@
     return out;
   }
 
+  // Phone numbers on the Golden set, by what the number shows: "+91 98765 43210" / "098765 43210" / "919876543210"
+  // -> Indian Mobile Number; "+1 415 555 0100" / "0044…" -> International Phone Number; no country code
+  // ("98765 43210") -> Contact Number. The 13-label set has Contact Number only.
+  const PHONE_TYPES = new Set(['Contact Number', 'Indian Mobile Number', 'International Phone Number']);
+  function phoneLabel(v) {
+    const s = String(v || '').trim();
+    const digits = s.replace(/\D/g, '');
+    if (/^\+\s*91/.test(s) || /^0091/.test(s) || (/^91[6-9]\d{9}$/.test(digits) && !/^\+/.test(s)) || /^0[6-9]\d{9}$/.test(digits)) return 'Indian Mobile Number';
+    if (/^\+\s*\d/.test(s) || /^00[1-9]/.test(s)) return 'International Phone Number';
+    return 'Contact Number';
+  }
+  const siteLabel = (d) => (PHONE_TYPES.has(d.label) && P.labelSet() === 'golden' ? phoneLabel(d.text) : P.labelOfType(d.label));
+
   function finish(all, text, ctx) {
     // A private IP address is PII in every project (PII/BII Annotation Guide, "IP/MAC Address"; the Golden list's
     // internal_ip). Only pieces of one ("24.8.17" of 10.24.8.17 read as a date) are dropped.
     const privates = privateIps(text);
     all = P.tableContext.apply(text, all).filter((d) => !isEmptyValue(d.text) &&
-      !(P.isDummyPhone && P.labelOfType(d.label) === 'Contact Number' && P.isDummyPhone(d.text)));
+      !(P.isDummyPhone && P.baseLabel(d.label) === 'Contact Number' && P.isDummyPhone(d.text)));
     const reported = withKnowledge(refinePinned(applyContext(all.filter((d) => P.typeReported(d.label)), text, ctx)));
     return linkHandles(resolveOverlaps(trimAddressEdges(sameSpanDedupe(reported), text))
-      .map((d) => ({ ...d, type: d.label, label: P.labelOfType(d.label) })), text)
+      .map((d) => ({ ...d, type: d.label, label: siteLabel(d) })), text)
       .filter((d) => !neverPii(d, text) &&
         !(P.baseLabel(d.label) !== 'IP Address' && privates.some(([a, b]) => d.start >= a && d.end <= b)))
       // The project's own rules (Code Base: "Dev" is not a person, dev servers are not PII).

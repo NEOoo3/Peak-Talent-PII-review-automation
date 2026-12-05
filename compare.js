@@ -72,6 +72,8 @@
     if (selector) {
       try { els = [...root.querySelectorAll(selector)]; } catch (e) { els = []; }
     }
+    // Marks another extension (the PeakTalent Auditor) draws into the document are not platform labels.
+    if (P.coexist) els = els.filter((el) => !P.coexist.isForeign(el));
     // Keep only the outermost labeled element when spans are nested.
     const elSet = new Set(els);
     els = els.filter((el) => {
@@ -95,6 +97,7 @@
         end: range.end,
         text,
         placeholder: isPlaceholderText(text, resolve, phRe),
+        el,   // the label element on the page (Remove clicks it)
       });
       covered.push([range.start, range.end]);
     }
@@ -475,7 +478,9 @@
       }
 
       // 'types' mode: the broad label of the type ("Credentials" on an Aadhaar number) is accepted too.
-      const agrees = (label) => label === d.label || (P.SETTINGS.labelMode === 'types' && label === P.broadLabel(d.label));
+      // The Golden set has a label per type: only that label is right ("IP Address" on an IPv6 address is
+      // "Labeled IP Address — use IPv6 Address"; "Indian Mobile Number" on a number with no +91 — use Contact Number).
+      const agrees = (label) => label === d.label;
       const same = matches.filter((m) => agrees(m.label));
       const diff = matches.filter((m) => !agrees(m.label));
 

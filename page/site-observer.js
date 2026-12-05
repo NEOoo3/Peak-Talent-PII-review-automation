@@ -17,7 +17,7 @@
    * @param autoApplied     Set of autoKey()s Auto-Fill applied in this task (not the reviewer's answers)
    * @returns [{span, answer}] in no particular order
    */
-  function diff(before, after, autoApplied) {
+  function diff(before, after, autoApplied, removedByUs) {
     if (!before || !after) return [];
     const usable = (l) => l.known && !l.placeholder && normValue(l.text);
     const prev = before.filter(usable);
@@ -42,8 +42,11 @@
       for (let i = 0; i < Math.max(was.length, now.length); i++) {
         const o = was[i];
         const n = now[i];
-        if (o && n) { if (o.label !== n.label) out.push({ span: n, answer: n.label }); continue; }
+        // A label our own Fix changed is the assistant's choice, not the reviewer's answer: nothing to learn.
+        if (o && n) { if (o.label !== n.label && !(autoApplied && autoApplied.has(autoKey(n.label, n.text)))) out.push({ span: n, answer: n.label }); continue; }
         if (n) { if (!(autoApplied && autoApplied.has(autoKey(n.label, n.text)))) out.push({ span: n, answer: n.label }); continue; }
+        // A label our own Remove took off (an Auto-Fill label undone) teaches nothing: it is not the reviewer saying "not PII".
+        if (removedByUs && removedByUs.has(autoKey(o.label, o.text))) continue;
         if (o.label !== 'Overscrubbed') out.push({ span: o, answer: P.learning ? P.learning.NOT_PII : 'NOT_PII' });
       }
     }

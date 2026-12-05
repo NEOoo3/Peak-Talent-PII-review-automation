@@ -13,6 +13,8 @@
       if (k === 'class') el.className = v;
       else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
       else if (k === 'bg') el.style.backgroundColor = v;
+      // CSS variables through the CSSOM (allowed under the page's CSP, unlike a style attribute)
+      else if (k === 'vars') for (const [name, val] of Object.entries(v)) { if (val) el.style.setProperty(name, val); }
       else if (k === 'checked' || k === 'open' || k === 'value') el[k] = v;
       else el.setAttribute(k, v === true ? '' : v);
     }
@@ -63,7 +65,8 @@
       shownOnce: false,
       dockLeft: false,
       open: new Set(['PI_TODO', 'BI_TODO', 'CRED_TODO', 'NOT_PII', 'CHECK', 'MISSED', 'WRONG_LABEL', 'OVERSCRUB', 'NEEDS_REVIEW', 'TASK', 'LEAKAGE', 'INCOHERENT', 'DATATYPE',
-        'NOT_SENSIBLE', 'UNKNOWN_TEXT', 'OVER_REDACTED', 'UNSURE']),
+        'NOT_SENSIBLE', 'UNKNOWN_TEXT', 'OVER_REDACTED', 'UNSURE', 'CHANGED']),
+      changing: null,         // key of the "Changed by you" row whose label picker is open
       expanded: new Set(),    // findings / cards whose details are shown
       dismissed: new Set(),   // notices the reviewer closed (this tab only)
       label: '',              // label filter ('' = all labels)
@@ -80,6 +83,7 @@
     let mode = 'status';
     let message = { text: 'Starting…', details: [] };
     let setupInfo = null;    // current click-setup step
+    let largeInfo = null;    // a skipped large document: {scrolls, words, reason}
     let searchTimer = null;
     let busyEl = null;       // "Updating…" indicator, updated without a full redraw
     let busyText = '';
@@ -212,7 +216,7 @@
       });
       // Nothing on screen unless there is a task (documents found, or setting up) or this is a
       // review page, where the quiet launcher waits and the panel explains any problem.
-      const visible = mode === 'result' || mode === 'setup' || isReviewPage();
+      const visible = mode === 'result' || mode === 'setup' || mode === 'large' || isReviewPage();
       root.className = 'root' + (ui.collapsed ? ' collapsed' : '') + (ui.dockLeft ? ' dock-left' : '') + (visible ? '' : ' hidden');
       const open = last ? last.result.findings.filter((f) => D.isIssue(f) && !last.reviewed.has(f.id)).length : null;
       const highlightsOn = last ? last.highlightsOn : true;
@@ -234,7 +238,8 @@
             class: 'launcher-fill', title: 'Label the issues in the right document automatically (Alt + A). Click again to stop. Drag to move it with the PII button.',
             onclick: () => { if (!dragged) cb.onAutoFill(); },
           }, ui.fillLabel || 'Auto-Fill PII') : null,
-          mode === 'result' && last && last.triage ? triagePill(last.triage) : null),
+          mode === 'result' && last && last.triage ? triagePill(last.triage) : null,
+          mode === 'large' && largeInfo ? triagePill({ verdict: 'PASS', reason: largeInfo.reason, counts: {}, missed: 0, scrolls: largeInfo.scrolls }) : null),
         h('aside', { class: 'panel', role: 'complementary', 'aria-label': 'PII Review Automation' },
           h('header', {},
             h('div', { class: 'title-row' },
@@ -304,6 +309,27 @@
         }, '×') : null,
         h('strong', {}, title, key && details && details.length ? [' ', moreToggle(key, 'More')] : null),
         showDetails ? h('ul', {}, details.map((d) => h('li', {}, h('code', {}, d)))) : null);
+    }
+
+    // A very large document: skipped so the page stays fast (nothing read, detected or labeled). The skip reason is
+    // ready to copy for the L2 field; "Analyze anyway" checks it all the same.
+    function renderLarge() {
+      const i = largeInfo;
+      const copy = (e) => {
+        const btn = e.currentTarget;
+        try { navigator.clipboard.writeText(i.reason).then(() => flash(btn, 'Copied ✓'), () => flash(btn, 'Copy failed')); } catch (err) { flash(btn, 'Copy failed'); }
+      };
+      frame(h('div', { class: 'body' },
+        h('div', { class: 'large-card' },
+          h('div', { class: 'large-badge' }, 'PASS'),
+          h('div', { class: 'large-title' }, 'Large document — skipped'),
+          h('div', { class: 'large-sub' }, `${i.scrolls >= 2 ? `About ${Math.round(i.scrolls)} scrolls · ` : ''}~${i.words.toLocaleString()} words`),
+          h('p', { class: 'large-text' }, 'Too big to check without slowing the page down, so nothing is read, detected or labeled here, and the page stays light while you skip it. By the Pass / Skip guidelines, a document this large is a PASS.'),
+          h('div', { class: 'task-reason' }, i.reason),
+          h('div', { class: 'setup-actions' },
+            h('button', { class: 'btn primary', title: 'Copy the skip reason for the L2 field', onclick: copy }, 'Copy skip reason'),
+            h('button', { class: 'btn', title: 'Check this document anyway (the page can slow down while it runs)', onclick: () => cb.onAnalyzeLarge && cb.onAnalyzeLarge() }, 'Analyze anyway')))),
+        'Large document · skipped');
     }
 
     function renderStatus() {
@@ -392,7 +418,10 @@
     function renderResult() {
       const { result, info } = last;
       const CATS = D.sections(last.stage);
-      const visible = filtered();
+      // Values the reviewer changed (Not PII, another label) leave their group at once and are listed
+      // together under "Changed by you" at the end, where they can be undone or changed again.
+      const changedIds = new Set((last.changes || []).flatMap((c) => c.ids));
+      const visible = filtered().filter((f) => !changedIds.has(f.id));
       const notes = (info || []).filter((i) => !ui.dismissed.has(i.key));
       const filtering = ui.category || ui.search.trim() || ui.hideReviewed || ui.label;
 
@@ -400,10 +429,12 @@
         const items = visible.filter((f) => f.category === c.key);
         return items.length ? categorySection(c, items) : null;
       });
+      sections.push(changedSection());
 
       const body = h('div', { class: 'body' },
         noticeBox(notes),
         summaryCard(),
+        fixAllBar(),
         taskCard(last.taskCheck),
         toolbar(),
         addSheet(),
@@ -465,7 +496,10 @@
       const multi = groups.filter((g2) => g2.size > 1);
       const singles = groups.filter((g2) => g2.size === 1);
       const limit = ui.limit[c.key] || PAGE;
+      // Labeled ✓: the labels our automation put on the page can be taken off again, all at once.
+      const autoHere = c.key === 'IDENTIFIED' && groups.length ? items.filter((f) => autoOf(f)).map((f) => f.id) : [];
       const el = section(c.key, c.title, items.length.toLocaleString(),
+        autoHere.length ? removeAllBar(autoHere) : null,
         multi.map((g2) => labelGroup(c.key, g2, multi.length)),
         singles.length ? h('ul', { class: 'items singles' + (multi.length ? ' after-groups' : '') },
           singles.slice(0, limit).map((g2) => clusterItem(g2.clusters[0], g2.label))) : null,
@@ -473,6 +507,69 @@
           h('button', { class: 'btn', onclick: () => { ui.limit[c.key] = limit + PAGE; redraw(); } }, `Show ${Math.min(PAGE, singles.length - limit)} more`)) : null);
       el.querySelector('summary').title = c.hint;
       return el;
+    }
+
+    // ---------- Remove: labels our automation (Auto-Fill, Fill, Auto-Apply) put on the page
+
+    const autoOf = (f) => Boolean(last.autoIds && last.autoIds.has(f.id));
+    // "Remove" / "Remove N": takes those labels off the page through the site's own popup.
+    function removeButton(ids, text, title) {
+      const mine = ids.filter((id) => last.autoIds && last.autoIds.has(id));
+      if (!mine.length || !cb.onRemoveLabels) return null;
+      return h('button', {
+        class: 'mini remove', title: title || 'Take this label off the page (Auto-Fill put it there); your own labels are never touched',
+        onclick: (e) => { e.currentTarget.disabled = true; e.currentTarget.textContent = 'Removing…'; cb.onRemoveLabels(mine); },
+      }, text || 'Remove');
+    }
+    // The bar on top of Labeled ✓: how many labels Auto-Fill put there, and "Remove all" (asks once more first).
+    function removeAllBar(ids) {
+      const armed = ui.removeArmed && Date.now() - ui.removeArmed < 4000;
+      return h('div', { class: 'auto-bar' },
+        h('span', { class: 'auto-bar-text' }, h('b', {}, String(ids.length)), ` label${ids.length === 1 ? '' : 's'} put by Auto-Fill`),
+        h('button', {
+          class: 'mini remove' + (armed ? ' armed' : ''),
+          title: 'Take every label Auto-Fill, Fill or Auto-Apply put on this page off again. Labels you put yourself stay.',
+          onclick: (e) => {
+            if (!armed) { ui.removeArmed = Date.now(); redraw(); setTimeout(() => { if (ui.removeArmed && Date.now() - ui.removeArmed >= 4000) { ui.removeArmed = 0; redraw(); } }, 4100); return; }
+            ui.removeArmed = 0;
+            e.currentTarget.disabled = true;
+            e.currentTarget.textContent = 'Removing…';
+            cb.onRemoveLabels(ids);
+          },
+        }, armed ? `Sure? Remove ${ids.length}` : 'Remove all'));
+    }
+
+    // ---------- Fix: a label on the page that should be another one ("IP Address" → "IPv6 Address")
+
+    const fixOf = (id) => (last.fixes && last.fixes.get(id)) || '';
+    function fixButton(ids, text) {
+      const mine = ids.filter(fixOf);
+      if (!mine.length || !cb.onFixLabels) return null;
+      const to = fixOf(mine[0]);
+      return h('button', {
+        class: 'mini fix', vars: { '--lc': P.labelInfo(to).color },
+        title: mine.length > 1 ? `Change these ${mine.length} labels on the page to the right ones` : `Change the label on the page to ${to}`,
+        onclick: (e) => { e.currentTarget.disabled = true; e.currentTarget.textContent = 'Fixing…'; cb.onFixLabels(mine); },
+      }, text || `Fix → ${to}`);
+    }
+    // The bar on top of the list: how many labels on the page should be another one, and "Fix all" (asks once more).
+    function fixAllBar() {
+      const ids = last.fixes ? [...last.fixes.keys()] : [];
+      if (!ids.length || !cb.onFixLabels) return null;
+      const armed = ui.fixArmed && Date.now() - ui.fixArmed < 4000;
+      return h('div', { class: 'fix-bar' },
+        h('span', { class: 'fix-bar-text' }, h('b', {}, String(ids.length)), ` label${ids.length === 1 ? '' : 's'} on the page should be another one`),
+        h('button', {
+          class: 'mini fix' + (armed ? ' armed' : ''),
+          title: 'Change every wrong label on this page to the right one, through the site\'s own popup (one pass per value)',
+          onclick: (e) => {
+            if (!armed) { ui.fixArmed = Date.now(); redraw(); setTimeout(() => { if (ui.fixArmed && Date.now() - ui.fixArmed >= 4000) { ui.fixArmed = 0; redraw(); } }, 4100); return; }
+            ui.fixArmed = 0;
+            e.currentTarget.disabled = true;
+            e.currentTarget.textContent = 'Fixing…';
+            cb.onFixLabels(ids);
+          },
+        }, armed ? `Sure? Fix ${ids.length}` : 'Fix all'));
     }
 
     // The answer shared by every finding in `ids`, or null when they differ or none is given.
@@ -511,12 +608,15 @@
       }, text);
       const color = P.labelInfo(grp.label).color;
       // Auto-Fill for this group alone: labels only these values on the page.
-      const fillN = cb.onAutoFillGroup && cb.fillCount ? cb.fillCount(ids) : 0;
-      const fillBtn = fillN ? h('button', {
-        class: 'mini fill', title: `Auto-Fill only this group: ${fillN} label${fillN === 1 ? '' : 's'} on the page (click the launcher's Auto-Fill to stop)`,
-        onclick: (e) => { e.currentTarget.disabled = true; e.currentTarget.textContent = 'Filling…'; cb.onAutoFillGroup(ids); },
-      }, `Fill ${fillN}`) : null;
-      return h('div', { class: 'grp' + (isOpen ? ' open' : '') },
+      // In Labeled ✓, Fill labels the places these values appear that are still unlabeled.
+      const labeledGroup = cat === 'IDENTIFIED' && grp.label !== 'Overscrubbed';
+      const fillBtn = fillButton(ids, labeledGroup ? `the unlabeled places of this ${grp.label} group` : `this ${grp.label} group`, true,
+        labeledGroup ? 'All labeled ✓' : '');
+      const autoN = cat === 'IDENTIFIED' ? ids.filter((id) => last.autoIds && last.autoIds.has(id)).length : 0;
+      const removeBtn = autoN ? removeButton(ids, `Remove ${autoN}`, `Take the ${autoN} ${grp.label} label${autoN === 1 ? '' : 's'} Auto-Fill put on the page off again`) : null;
+      const fixN = ids.filter(fixOf).length;
+      const fixBtn = fixN > 1 ? fixButton(ids, `Fix ${fixN}`) : null;
+      return h('div', { class: 'grp' + (isOpen ? ' open' : ''), vars: { '--lc': color } },
         h('div', { class: 'grp-head' },
           h('button', { class: 'grp-toggle', 'aria-expanded': String(isOpen), onclick: () => { ui.groupState.set(key, !isOpen); redraw(); } },
             h('span', { class: 'caret' }, '›'),
@@ -525,8 +625,10 @@
             h('span', { class: 'grp-count', title: grp.clusters.length < all.length ? `${grp.clusters.length} different values, ${all.length} in all` : '' },
               grp.clusters.length < all.length ? `${all.length} · ${grp.clusters.length} unique` : String(all.length)),
             doneCount ? h('span', { class: 'grp-done' }, doneCount === all.length ? '✓' : `${doneCount} done`) : null),
-          (q && all.length > 1) || fillBtn ? h('div', { class: 'grp-actions' },
+          (q && all.length > 1) || fillBtn || removeBtn || fixBtn ? h('div', { class: 'grp-actions' },
+            fixBtn,
             fillBtn,
+            removeBtn,
             q && all.length > 1 ? [groupBtn(q.yes, q.yes.key === 'redact' ? 'Redact all' : 'All PII'),
               groupBtn(q.no, q.no.key === 'keep' ? 'Keep all' : 'None PII')] : null) : null),
         ui.teach && ui.teach.key === key ? teachSheet() : null,
@@ -534,6 +636,87 @@
         isOpen && more > 0 ? h('div', { class: 'more' },
           h('button', { class: 'btn', onclick: () => { ui.limit[limitKey] = limit + PAGE; redraw(); } }, `Show ${Math.min(PAGE, more)} more`),
           h('span', { class: 'hint' }, ` ${more.toLocaleString()} not shown`)) : null);
+    }
+
+    // "Fill" / "Fill N": label these findings on the page now (one value, or a whole label group). Shown only
+    // when there is something to label; a value answered "Keep (not PII)" / "Not PII" is never filled.
+    function fillButton(ids, what, count, doneText) {
+      const n = (cb.onFillValues || cb.onAutoFillGroup) && cb.fillCount ? cb.fillCount(ids) : 0;
+      // Labeled ✓ groups always show where Fill stands: nothing left means every place is labeled.
+      if (!n) return doneText ? h('button', { class: 'mini fill', disabled: true, title: 'Every place this value appears on the right is labeled' }, doneText) : null;
+      return h('button', {
+        class: 'mini fill', title: `Label ${what} on the page now: ${n} label${n === 1 ? '' : 's'} (click the launcher's Auto-Fill to stop)`,
+        onclick: (e) => {
+          e.currentTarget.disabled = true;
+          e.currentTarget.textContent = 'Filling…';
+          (cb.onFillValues || cb.onAutoFillGroup)(ids);
+        },
+      }, count || n > 1 ? `Fill ${n}` : 'Fill');
+    }
+
+    // "Changed by you": every value whose answer went against the tool, grouped by what it is now
+    // (Not PII, or the label picked). Each can be filled, undone (back to what the tool found) or changed again.
+    function changedSection() {
+      const changes = last.changes || [];
+      if (!changes.length) return null;
+      const NOT = P.learning ? P.learning.NOT_PII : 'NOT_PII';
+      const nameOf = (to) => (to === NOT ? 'Not PII' : to || 'PII');
+      const groups = new Map();
+      for (const c of changes) {
+        const k = nameOf(c.to);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(c);
+      }
+      const row = (c) => {
+        // The "is it another label?" question asked after a Keep / Not PII answer follows the value here.
+        const asked = Boolean(ui.teach && ui.teach.ids.some((id) => c.ids.includes(id)));
+        const open = ui.changing === c.key || asked;
+        const pii = c.to !== NOT;
+        const done = () => { ui.changing = null; ui.teach = null; };
+        return h('li', { class: 'item changed' + (c.ids.includes(ui.cursor) ? ' current' : ''), 'data-ids': c.ids.join(' ') },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'line1' },
+              h('button', {
+                class: 'item-main', title: c.ids.length ? 'Show on both documents' : 'No longer found in this document',
+                onclick: () => { const f = c.ids.length && last.result.findings.find((x) => x.id === c.ids[0]); if (f) cb.onSelect(f); },
+              }, h('span', { class: 'quote' }, `“${truncate(c.text || '', 60)}”`)),
+              c.ids.length > 1 ? h('span', { class: 'times', title: `Found ${c.ids.length} times` }, `×${c.ids.length}`) : null,
+              h('span', { class: 'status-chip', title: 'What the tool said → your answer' },
+                `${c.from || 'Not PII'} → ${nameOf(c.to)}`)),
+            h('div', { class: 'item-actions' },
+              pii && c.ids.length ? fillButton(c.ids, `“${truncate(c.text || '', 30)}” as ${nameOf(c.to)}`) : null,
+              h('button', {
+                class: 'vbtn', title: `Undo: back to what the tool found${c.from ? ` (${c.from})` : ' (not PII)'}; what was learned from this answer is forgotten`,
+                onclick: () => { done(); cb.onUndoChange(c.key); },
+              }, 'Undo'),
+              h('button', {
+                class: 'vbtn' + (open ? ' on' : ''), 'aria-expanded': String(open), title: 'Pick another label, or Not PII',
+                onclick: () => { if (open) done(); else ui.changing = c.key; redraw(); },
+              }, 'Change…')),
+            open ? h('div', { class: 'teach', role: 'group', 'aria-label': 'Change this answer' },
+              h('div', { class: 'teach-q' }, `“${truncate(c.text || '', 40)}” is…`),
+              pii ? h('div', { class: 'teach-opts' }, h('button', {
+                class: 'tbtn', title: 'Not PII: never labeled', onclick: () => { done(); cb.onRechange(c.key, NOT); },
+              }, 'Not PII')) : null,
+              labelPicker((label) => { done(); cb.onRechange(c.key, label); },
+                { exclude: pii ? c.to : '', near: c.from || (pii ? c.to : ''), verb: 'It is PII:' })) : null));
+      };
+      const el = section('CHANGED', 'Changed by you', String(changes.length),
+        [...groups].map(([name, list]) => {
+          const ids = list.flatMap((c) => c.ids);
+          const color = name === 'Not PII' ? 'transparent' : P.labelInfo(name).color;
+          return h('div', { class: 'grp open', vars: { '--lc': name === 'Not PII' ? '' : color } },
+            h('div', { class: 'grp-head' },
+              h('div', { class: 'grp-toggle' },
+                h('span', { class: 'dot', bg: color }),
+                h('span', { class: 'grp-name' }, name),
+                h('span', { class: 'grp-count' }, String(list.length))),
+              name !== 'Not PII' && ids.length ? h('div', { class: 'grp-actions' }, fillButton(ids, `every ${name} you picked`, true)) : null),
+            h('ul', { class: 'items' }, list.map(row)));
+        }));
+      el.querySelector('summary').title = 'Values you answered differently from the tool. They follow your answer everywhere (Auto-Fill too). Undo puts one back; Change… picks again.';
+      el.classList.add('changed-sec');
+      return el;
     }
 
     // One value: its text (×N when found several times), a short status, and the two answers.
@@ -576,6 +759,7 @@
         }, 'Report a problem')) : null;
       return h('li', {
         class: 'item' + (done ? ' done' : '') + (ids.includes(ui.cursor) ? ' current' : ''), 'data-ids': ids.join(' '),
+        vars: { '--lc': P.labelInfo(showLabel || labelOf(f)).color },
       },
         q ? null : h('input', {
           type: 'checkbox', checked: done, title: 'Mark as reviewed', 'aria-label': 'Mark as reviewed',
@@ -589,6 +773,10 @@
             cl.length > 1 ? h('span', { class: 'times', title: `Found ${cl.length} times` }, `×${cl.length}`) : null,
             h('span', { class: 'status-chip' }, D.short(f, stage))),
           h('div', { class: 'item-actions' },
+            (D.isIssue(f) && f.category !== 'TASK') || (f.category === 'IDENTIFIED' && !f.settled)
+              ? fillButton(ids, `“${truncate(f.text || '', 30)}”`) : null,
+            f.category === 'IDENTIFIED' ? removeButton(ids) : null,
+            fixButton(ids),
             q ? [choice(q.yes), choice(q.no)] : null,
             relabeled ? h('span', { class: 'tag', bg: P.labelInfo(relabeled).color, title: 'The label you chose' }, `→ ${relabeled}`) : null,
             res ? h('span', { class: 'outcome' + (res.fix ? ' fix' : ' ok'), title: res.text }, res.fix ? 'To fix' : 'OK') : null,
@@ -936,6 +1124,7 @@
       if (mode === 'setup' && setupInfo) renderSetup();
       else if (mode === 'error') renderError();
       else if (mode === 'result' && last) renderResult();
+      else if (mode === 'large' && largeInfo) renderLarge();
       else renderStatus();
     }
 
@@ -979,6 +1168,8 @@
         redraw();
       },
       showSetup(info) { setupInfo = info; mode = 'setup'; ui.collapsed = false; redraw(); },
+      /** A very large document, skipped: {scrolls, words, reason}. */
+      showLarge(info) { largeInfo = info; mode = 'large'; last = null; redraw(); },
       endSetup() { setupInfo = null; if (mode === 'setup') mode = 'status'; redraw(); },
       get mode() { return mode; },
       showStatus(text, details) { message = { text, details: details || [] }; mode = 'status'; last = null; redraw(); },

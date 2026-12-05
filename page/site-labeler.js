@@ -157,7 +157,8 @@
 
   // ---------- word rules
 
-  const isWordChar = (ch) => Boolean(ch && /[\p{L}\p{N}_]/u.test(ch));
+  // "_" separates words: a value inside a snake_case name ("_exotel_call_sid") is labeled there too.
+  const isWordChar = (ch) => Boolean(ch && /[\p{L}\p{N}]/u.test(ch));
   function isWordBounded(text, start, end) {
     const prev = start > 0 ? text[start - 1] : '';
     const next = end < text.length ? text[end] : '';
@@ -265,8 +266,117 @@
     }
   }
 
+  // ---------- removing a label
+
+  // Clicking a label on the site opens its edit popup ("Change label for …") with a Remove button and, for a value
+  // labeled in several places, a "matching" checkbox that removes them all at once.
+  const REMOVE_RE = /^\s*(?:\S+\s+)?(?:remove|delete|clear)(?:\s+(?:label|annotation))?\s*$/i;
+  const visible = (el) => Boolean(el && el.isConnected && el.getClientRects().length);
+  const removeButtonOf = (box) => [...box.querySelectorAll('button, [role="menuitem"], [role="button"]')]
+    .find((b) => visible(b) && REMOVE_RE.test(b.textContent || '') && !b.disabled);
+  function findEditDialog() {
+    for (const d of document.querySelectorAll('[role="dialog"], .ant-modal, .ant-popover, .ant-dropdown')) {
+      if (visible(d) && removeButtonOf(d) && !(P.coexist && P.coexist.isForeign(d))) return d;
+    }
+    return null;
+  }
+  // A real press: pointer and mouse down/up and a click at the element's centre (what a person's click sends).
+  function press(el) {
+    const r = el.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 1,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    const P2 = typeof PointerEvent === 'function';
+    if (P2) el.dispatchEvent(new PointerEvent('pointerdown', o));
+    el.dispatchEvent(new MouseEvent('mousedown', o));
+    if (P2) el.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('click', { ...o, buttons: 0 }));
+  }
+
+  /**
+   * Remove one label from the site through its own popup. `matching`: also remove the same label on the same value
+   * everywhere (the popup's "matching" checkbox). Resolves true when the popup applied and closed.
+   * Fast by design: it waits for the popup to open and close (checked every 20 ms), never for fixed times, and never
+   * for the page to be scanned again.
+   */
+  async function removeAnnotation(el, matching) {
+    if (!el || !el.isConnected) return false;
+    await closeStrayDialog();
+    const r = el.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight) { el.scrollIntoView({ block: 'center', behavior: 'auto' }); await sleep(30); }
+    let dlg = null;
+    for (let attempt = 0; attempt < 2 && !dlg; attempt++) {
+      if (attempt === 0) press(el); else el.click();
+      dlg = await waitFor(findEditDialog, attempt === 0 ? 900 : 1500, 20);
+    }
+    if (!dlg) return false;
+    // "Remove matching entries" (or "Annotate matching entries" in the same popup): ticked only when asked.
+    for (const cb of dlg.querySelectorAll('input[type="checkbox"]')) {
+      const text = ((cb.closest('label') || cb.parentElement || {}).textContent || '');
+      if (!/matching/i.test(text)) continue;
+      if (cb.checked !== Boolean(matching)) simulateClick(cb.closest('label.ant-checkbox-wrapper') || cb.closest('label') || cb);
+      await waitFor(() => cb.checked === Boolean(matching), 500, 20);
+    }
+    const rm = removeButtonOf(dlg);
+    if (!rm) {
+      const cancel = [...dlg.querySelectorAll('button')].find((b) => /cancel|close/i.test(b.textContent || ''));
+      if (cancel) simulateClick(cancel); else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      return false;
+    }
+    simulateClick(rm);
+    // Some popups ask to confirm ("Are you sure?" → OK / Yes).
+    const confirm = await waitFor(() => {
+      for (const b of document.querySelectorAll('.ant-popconfirm button, .ant-modal-confirm button, [role="alertdialog"] button')) {
+        if (visible(b) && /^\s*(?:ok|yes|remove|delete|confirm)\s*$/i.test(b.textContent || '')) return b;
+      }
+      return null;
+    }, 250, 20);
+    if (confirm) simulateClick(confirm);
+    const closed = await waitFor(() => !visible(dlg) || !findEditDialog(), 2500, 20);
+    window.getSelection().removeAllRanges();
+    return Boolean(closed);
+  }
+
+  /**
+   * Change a label on the site to another one in its own edit popup ("Change label for …": pick the label, Apply).
+   * `matching`: the same change everywhere the value carries that label. Resolves true when it applied and closed;
+   * false (popup cancelled, nothing changed) when the popup has no label list or the label is not in it.
+   */
+  async function changeAnnotation(el, label, matching) {
+    if (!el || !el.isConnected || !label) return false;
+    await closeStrayDialog();
+    const r = el.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight) { el.scrollIntoView({ block: 'center', behavior: 'auto' }); await sleep(30); }
+    let dlg = null;
+    for (let attempt = 0; attempt < 2 && !dlg; attempt++) {
+      if (attempt === 0) press(el); else el.click();
+      dlg = await waitFor(findEditDialog, attempt === 0 ? 900 : 1500, 20);
+    }
+    if (!dlg) return false;
+    const cancel = async () => {
+      const c = [...dlg.querySelectorAll('button')].find((b) => /cancel|close/i.test(b.textContent || ''));
+      if (c) simulateClick(c); else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await waitFor(() => !visible(dlg), 800, 20);
+      return false;
+    };
+    if (!dlg.querySelector('.ant-select, [role="combobox"], select')) return cancel();
+    if (!(await chooseLabel(dlg, label))) return cancel();
+    for (const cb of dlg.querySelectorAll('input[type="checkbox"]')) {
+      const text = ((cb.closest('label') || cb.parentElement || {}).textContent || '');
+      if (!/matching/i.test(text)) continue;
+      if (cb.checked !== Boolean(matching)) simulateClick(cb.closest('label.ant-checkbox-wrapper') || cb.closest('label') || cb);
+      await waitFor(() => cb.checked === Boolean(matching), 500, 20);
+    }
+    const apply = await waitFor(() => { const b = findApply(dlg); return b && !b.disabled ? b : null; }, 1500, 20);
+    if (!apply) return cancel();
+    simulateClick(apply);
+    const closed = await waitFor(() => !visible(dlg) || !findEditDialog(), 2500, 20);
+    window.getSelection().removeAllRanges();
+    return Boolean(closed);
+  }
+
   P.siteLabeler = {
-    MIN_TOKEN_LENGTH, sleep, waitFor, simulateClick, applySingleAnnotation, closeStrayDialog,
+    MIN_TOKEN_LENGTH, sleep, waitFor, simulateClick, applySingleAnnotation, closeStrayDialog, removeAnnotation, changeAnnotation,
     isWordBounded, allWordBoundedIndexes, valueSpans, wordSpans, freeRuns, isFiller, rangeHasLabel,
   };
 })(globalThis);

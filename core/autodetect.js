@@ -174,6 +174,8 @@
     const badges = new Set();
     for (const el of rightEl.querySelectorAll('*')) {
       if (SKIP.has(el.tagName) || el.textContent.length > 400) continue;
+      // The PeakTalent Auditor's suggestion marks carry label names too, but they are not the platform's labels.
+      if (P.coexist && P.coexist.isForeign(el)) continue;
       const found = labelSpecFor(el, resolve);
       if (!found) continue;
       if (found.key.startsWith('badge:')) found.spec.ignoreInText.forEach((s) => badges.add(s));

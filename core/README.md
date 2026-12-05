@@ -13,6 +13,8 @@ The shared engine: label definitions, the detection engine, document reading, le
 | `known-names.js` | Well-known public names (top companies, institutes, brands, banks) that are not PII |
 | `knowledge.js` | Offline knowledge base lookups (Wikidata companies and people, Tranco top domains) |
 | `redaction-rules.js` | Rules for the redaction check: same type, readable replacement, language and structure |
+| `coexist.js` | Living beside the PeakTalent Auditor: tells its suggestion marks from platform labels, ignores its page rewrites, waits while it labels |
+| `format-rules.js` | The Entity Marking guide's format rules: a scrubbed email, phone number or IFSC code that keeps its format is still labeled |
 | `pii-keys.js` | Field and file names that say what a value is (`nomor_kk`, `vpc_id`) and strict shape checks |
 | `structured.js` | Reads a document's structure: CSV headers, JSON keys, `Key:` labels and their values |
 | `projects.js` | Detects the task's project and client from its name; per-project rules |

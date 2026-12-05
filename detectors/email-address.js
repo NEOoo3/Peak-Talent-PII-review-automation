@@ -31,6 +31,8 @@
     while ((m = EMAIL.exec(text)) !== null) {
       const v = m[0];
       if (/\.\./.test(v) || U.isDummyDomain(v.split('@')[1])) continue;
+      // "Message-ID: <CANp-QS43…@mail.gmail.com>", In-Reply-To, References: a message id, not an address.
+      if (U.isMessageId(text, m.index, m.index + v.length)) continue;
       // "https://key@o0.ingest.sentry.io/0", "postgres://user:pass@host": the part of a link before "@" is not an e-mail.
       if (U.insideUrl(text, m.index)) continue;
       // "git@github.com:acme/payments.git": a repository address (URL/Link), not an e-mail.

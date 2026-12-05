@@ -84,13 +84,21 @@
       learnStats: null,       // what the learned corrections changed in this document
       taught: new Map(),      // finding id -> remembered value key (to undo when the answer is cleared)
       relabel: new Map(),     // finding id -> label the reviewer chose instead of the detected one
+      // The reviewer's answers in this task, by value (not by finding id: ids change on every analysis, so an
+      // answer kept by id was lost after Auto-Fill or a label edit). value key -> entry, one entry per answer
+      // shared by all its keys: {kind: 'notPii' | 'pii' | 'label', to, from, text, keys, lkeys, changed, at}.
+      answers: new Map(),
       lastTaught: [],         // value keys of the last "what is it?" answer (for "Undo last answer")
       autoApplied: new Set(), // "<label>|<text>" put on the page by Auto-Fill in this task (not the reviewer's own labels)
+      autoHashes: new Set(),  // the same, as hashes kept in extension storage (they outlive a page reload)
+      autoRemoved: new Set(), // "<label>|<text>" our Remove took off again: not the reviewer saying "not PII"
       siteLearned: 0,         // label edits on the page learned from, in this task
       selection: null,        // last text the reviewer selected in a document: {text, side, offset}
     };
 
     const hashOf = (model) => model.hash || (model.hash = P.util.hash(model.text));
+    // Text that is never the documents': the site's label badges, and the PeakTalent Auditor's boxes and panels.
+    const ignoreSel = (S) => (S.ignoreInText || []).concat(P.coexist ? [P.coexist.IGNORE_TEXT] : []).join(',');
     const refresh = () => { renderHighlights(); renderPanel(); };
     const toggle = (set, key, on) => { if (on) set.add(key); else set.delete(key); };
 
@@ -100,6 +108,9 @@
     // Links: finding them and telling a real link from a file name (page/url-rules.js, Public Suffix List).
     const { PROTOCOL_OR_TLD_RE, URL_LIKE_PIECE_RE, OVERSCRUB_TOKEN_RE, cleanUrlStr, validUrl, findUrlSpans } = P.urlRules;
     const validateUrlsOffline = P.urlRules.validateOffline;
+    // The Entity Marking guide's format rules (core/format-rules.js): a scrubbed value that keeps its format is labeled.
+    const F = P.formatRules;
+    const { looksLikeEmail } = F;
 
     const DIGITISH_RE = /^[\d\s.,:;_*|\/\\\-+()#]+$/;
 
@@ -143,6 +154,9 @@
         rToken = cleanUrlStr(rightText.slice(ts, te));
       }
 
+      // An email is never a link, even though "name@site.com" ends like one and its host is a real domain.
+      if (f.label !== 'URL/Link' && (F.familyOf(f.label, f.type) === 'email' || looksLikeEmail(lt) || looksLikeEmail(rToken))) return null;
+
       const leftIsUrl = f.label === 'URL/Link' || (lt && (URL_LIKE_PIECE_RE.test(lt) || validUrl(lt)));
       const rightLooksUrl = Boolean((rt && URL_LIKE_PIECE_RE.test(rt)) || (rToken && URL_LIKE_PIECE_RE.test(rToken)));
 
@@ -175,10 +189,82 @@
       return out.sort((a, b) => a.start - b.start || b.end - a.end);
     }
 
+    // The same text once every "=" is taken out (and spacing evened): only "=" signs differ.
+    const withoutEquals = (s) => squash(String(s || '').replace(/\s*=+\s*/g, ''));
+    const onlyEqualsDiffer = (a, b) => Boolean(a && b && a !== b && /=/.test(a + b) && withoutEquals(a) === withoutEquals(b));
+
+    // Email source (quoted-printable) cuts long lines with a soft break: "=" at the end of a line. The two
+    // documents cut the same words in different places ("c=⏎ellpadding" on the left, "ce=⏎llpadding" on the
+    // right), so the comparison pairs pieces that look changed. Rejoined, every word is the same.
+    // `joinEquals`: the text with soft breaks rejoined and every other "=" taken out.
+    const joinEquals = (s) => String(s || '').replace(/=[ \t]*\r?\n[ \t]*/g, '').replace(/=/g, '');
+    const WORD_SPLIT = /[^\p{L}\p{N}_]+/u;
+    const eqWordCache = { left: { text: null, set: null }, right: { text: null, set: null } };
+    function eqWords(side, text) {
+      const c = eqWordCache[side];
+      if (c.text !== text) { c.text = text; c.set = new Set(joinEquals(text).split(WORD_SPLIT).filter(Boolean)); }
+      return c.set;
+    }
+    const isWordCh = (ch) => Boolean(ch) && /[\p{L}\p{N}_]/u.test(ch);
+    // The whole word around [s, e), across "=" signs and soft line breaks, plus whether an "=" was part of it.
+    function wordAcrossEquals(text, s, e) {
+      let eq = /=/.test(text.slice(s, e));
+      for (;;) {
+        if (isWordCh(text[s - 1])) { s--; continue; }
+        if (text[s - 1] === '=' && isWordCh(text[s - 2])) { s -= 1; eq = true; continue; }
+        const m = /([\p{L}\p{N}_])=[ \t]*\r?\n[ \t]*$/u.exec(text.slice(Math.max(0, s - 40), s));
+        if (m) { s -= m[0].length - 1; eq = true; continue; }
+        break;
+      }
+      for (;;) {
+        if (isWordCh(text[e])) { e++; continue; }
+        if (text[e] === '=' && isWordCh(text[e + 1])) { e += 1; eq = true; continue; }
+        const m = /^=[ \t]*\r?\n[ \t]*/.exec(text.slice(e, e + 40));
+        if (m) { eq = true; if (isWordCh(text[e + m[0].length])) { e += m[0].length; continue; } e += 1; }
+        break;
+      }
+      return { s, e, eq };
+    }
+    /**
+     * A change that is only "=" signs: misplaced, added, dropped, or soft line breaks cut in other places.
+     * Every word of the changed text, rejoined across "=", is found the same in the other document.
+     */
+    function onlyEqualsChange(f) {
+      if (!state.leftModel || !state.rightModel) return false;
+      const wordsOf = (text, span) => {
+        const w = wordAcrossEquals(text, span.start, span.end);
+        return { eq: w.eq, words: joinEquals(text.slice(w.s, w.e)).split(WORD_SPLIT).filter(Boolean) };
+      };
+      // Both sides known: the rejoined words must be the very same on the two sides.
+      if (f.left && f.right && f.left.end > f.left.start && f.right.end > f.right.start) {
+        const l = wordsOf(state.leftModel.text, f.left);
+        const r = wordsOf(state.rightModel.text, f.right);
+        return (l.eq || r.eq) && l.words.length > 0 && l.words.join(' ') === r.words.join(' ');
+      }
+      // Text only on one side (the comparison split the word differently): every rejoined word is in the other document.
+      const sides = [];
+      if (f.right && f.right.end > f.right.start) sides.push([state.rightModel.text, f.right, eqWords('left', state.leftModel.text)]);
+      if (f.left && f.left.end > f.left.start) sides.push([state.leftModel.text, f.left, eqWords('right', state.rightModel.text)]);
+      if (!sides.length) return false;
+      let eq = false;
+      for (const [text, span, other] of sides) {
+        const w = wordAcrossEquals(text, span.start, span.end);
+        eq = eq || w.eq;
+        const words = joinEquals(text.slice(w.s, w.e)).split(WORD_SPLIT).filter(Boolean);
+        if (!words.length || !words.every((x) => other.has(x))) return false;
+      }
+      return eq;
+    }
+
     function notReallyOverscrubbed(f) {
+      // Only "=" signs differ ("color" → "colo=r", soft line breaks in email source): not over-scrubbing.
+      if (onlyEqualsChange(f)) return true;
       if (!f.right || !state.rightModel || !state.leftModel) return false;
       const lt = f.left ? squash(state.leftModel.text.slice(f.left.start, f.left.end)) : '';
       const rt = squash(state.rightModel.text.slice(f.right.start, f.right.end));
+      // Only an "=" added, dropped or moved ("color" → "colo=r", "color=", "=color"): the word was not
+      // replaced, so it is not over-scrubbing. Left as it is.
+      if (onlyEqualsDiffer(lt, rt)) return true;
       // The reviewer said the original is not PII: changing it is over-scrubbing, whatever the field.
       if (lt && P.learning.isNotPii(lt)) return false;
       // A plain date (not a date of birth) that was changed: over-scrubbing, digits or not.
@@ -356,7 +442,7 @@
       let failed = 0;
       try {
         for (const w of words) {
-          if (!state.autoFilling) break;
+          if (!state.autoFilling || !(await auditorFree())) break;
           live = liveRight();
           state.rightModel = live.model;
           state.rightLabels = live.labels;
@@ -379,7 +465,7 @@
             // The card ticks "Annotate matching entries" (the same value elsewhere gets the label too), except for a
             // small word like "the" on its own: its scrubbed letters elsewhere are not the same word. Auto-Fill never ticks it.
             const filler = t === targets[0] && t.end === w.end ? w.filler : !/\s/.test(t.text) && P.siteLabeler.isFiller('', t.text, t.label);
-            if (await applySingleAnnotation(range, t.label, !filler)) { applied++; state.autoApplied.add(autoKey(t.label, t.text)); } else failed++;
+            if (await applySingleAnnotation(range, t.label, !filler)) { applied++; noteAuto(t.label, t.text); } else failed++;
             if (words.length > 1 || targets.length > 1) await sleep(160);
           }
         }
@@ -497,15 +583,27 @@
         await P.learning.reset();
         state.taught.clear();
         state.relabel.clear();
+        state.answers.clear();
+        state.verdicts.clear();
+        state.reviewed.clear();
         state.lastTaught = [];
         state.answersVer++;
         rerun('learning-reset');
       },
       onSetup: startSetup,
       onAutoFill: () => runAutoFill(),
-      onAutoFillGroup: (ids) => runAutoFill(groupFilter(ids)),
-      /** How many labels Auto-Fill would put for this group (0: no button). */
-      fillCount: (ids) => { try { return state.autoFilling ? 0 : groupFillCount(ids); } catch (e) { return 0; } },
+      onAutoFillGroup: (ids) => fillValues(ids),
+      /** Fill one value or one label group: label these findings on the page now. */
+      onFillValues: (ids) => fillValues(ids),
+      /** How many labels a Fill on these findings would put (0: no button). */
+      fillCount: (ids) => { try { return valueFillCount(ids); } catch (e) { return 0; } },
+      /** "Changed by you": undo a change (back to what the tool found), or change it again. */
+      onUndoChange: (key) => undoChange(key),
+      onRechange: (key, label) => rechange(key, label),
+      /** Remove labels our automation put on the page (Labeled ✓ → Remove / Remove all). */
+      onRemoveLabels: (ids) => removeAutoLabels(ids),
+      /** Fix wrong labels on the page ("IP Address" → "IPv6 Address"): one value, a group, or all. */
+      onFixLabels: (ids) => fixWrongLabels(ids),
       async onSaveDetected() {
         if (!P.config.detected) return;
         await P.config.save({ ...P.config.detected, method: 'auto' });
@@ -523,6 +621,14 @@
         state.labelSetPref = pref;
         P.config.savePrefs({ labelSet: pref });
         analyze('label-set', true);
+      },
+      /** A skipped large document: check it anyway (this task only). */
+      onAnalyzeLarge() {
+        if (!state.sticky) return;
+        state.largeOk = largeKeyOf(state.sticky.loc);
+        state.largeKey = null;
+        panel.showStatus("Checking the large document…");
+        analyze("large-anyway", true);
       },
       async onResetSetup() {
         await P.config.reset();
@@ -545,47 +651,212 @@
       return k;
     }
 
+    // ---------- the reviewer's answers, by value (state.answers)
+
+    // Every text a finding stands for: the original value, its replacement on the right, the text shown.
+    function keysOf(f) {
+      const out = new Set();
+      if (f.left && state.leftModel) out.add(valueKey(state.leftModel.text.slice(f.left.start, f.left.end)));
+      if (f.right && state.rightModel) out.add(valueKey(state.rightModel.text.slice(f.right.start, f.right.end)));
+      if (f.text) out.add(valueKey(f.text));
+      out.delete('');
+      return [...out];
+    }
+    const answerOf = (text) => state.answers.get(valueKey(text)) || null;
+    function answerOfFinding(f) {
+      for (const k of keysOf(f)) { const a = state.answers.get(k); if (a) return a; }
+      return null;
+    }
+    // The PII label the tool gave a finding ('' when it found no PII there).
+    const toolLabel = (f) => { const l = f.label || f.rightLabel || ''; return l === 'Overscrubbed' ? '' : l; };
+    const notPiiVerdict = (f) => (P.decisions.own(f, state.stage) === 'L1' ? 'no' : 'keep');
+    // A change on the right where no PII was found: its label would be Overscrubbed.
+    const isOverscrubFinding = (f) => P.decisions.own(f, state.stage) === 'L2' &&
+      (f.category === 'OVER_REDACTED' || f.category === 'UNKNOWN_TEXT' || (f.category === 'UNSURE' && !f.label));
+    const isPiiVerdict = (v) => v === 'yes' || v === 'redact';
+    // One answer entry per value: "Keep all" on a group of 3 different emails is 3 answers.
+    function byValue(fs) {
+      const m = new Map();
+      for (const f of fs) {
+        const k = keysOf(f)[0] || `#${f.id}`;
+        if (!m.has(k)) m.set(k, []);
+        m.get(k).push(f);
+      }
+      return [...m.values()];
+    }
+
+    /**
+     * Remember an answer for one value (the findings `fs` share it). kind: 'notPii', 'pii' (the tool's label),
+     * or 'label' (another label, `to`). `changed`: the answer goes against what the tool said; those values are
+     * listed under "Changed by you", where they can be undone or changed again.
+     */
+    function setAnswer(fs, kind, to) {
+      if (!fs.length) return null;
+      const f0 = fs[0];
+      const label0 = toolLabel(f0);
+      const suggested = P.decisions.suggested(f0, state.stage);
+      const toolPii = suggested ? isPiiVerdict(suggested) : Boolean(label0);
+      // What the tool said: its label, or '' for "not PII" (a label already on the page it found no PII under).
+      const from = toolPii ? label0 : '';
+      if (kind === 'label' && (!to || to === from)) kind = 'pii';
+      const changed = kind === 'label' || (kind === 'notPii' || kind === 'leave') === toolPii;
+      const keys = new Set();
+      const lkeys = new Set();
+      for (const f of fs) {
+        const old = answerOfFinding(f);
+        if (old) { old.keys.forEach((k) => keys.add(k)); old.lkeys.forEach((k) => lkeys.add(k)); }
+        keysOf(f).forEach((k) => keys.add(k));
+        const t = state.taught.get(f.id);
+        if (t) lkeys.add(t);
+      }
+      const entry = {
+        kind, to: kind === 'notPii' || kind === 'leave' ? P.learning.NOT_PII : kind === 'label' ? to : label0, from, changed,
+        text: squash(f0.text || (f0.left && state.leftModel ? state.leftModel.text.slice(f0.left.start, f0.left.end) : '')),
+        keys: [...keys], lkeys: [...lkeys], at: Date.now(),
+      };
+      for (const k of keys) state.answers.set(k, entry);
+      return entry;
+    }
+    function dropAnswer(a) {
+      if (!a) return false;
+      for (const k of a.keys) if (state.answers.get(k) === a) state.answers.delete(k);
+      for (const lk of a.lkeys) P.learning.forget(lk);
+      return a.lkeys.length > 0;
+    }
+
     // An answer that agrees with the detected label is remembered quietly (it takes effect on the next
     // analysis, so the item does not jump under the reviewer). Clearing an answer forgets it again.
-    function setVerdicts(ids, verdict) {
+    function applyVerdicts(ids, verdict) {
       let forgot = false;
       state.answersVer++;
+      const fs = [];
       for (const id of ids) {
         if (verdict) state.verdicts.set(id, verdict); else state.verdicts.delete(id);
         toggle(state.reviewed, id, Boolean(verdict));
         state.relabel.delete(id);
+        const f = findingById(id);
         if (!verdict) {
           const k = state.taught.get(id);
           if (k) { P.learning.forget(k); state.taught.delete(id); forgot = true; }
+          if (f && dropAnswer(answerOfFinding(f))) forgot = true;
           continue;
         }
-        const f = findingById(id);
-        const plan = f && P.decisions.learnPlan(f, state.stage, verdict);
+        if (!f) continue;
+        fs.push(f);
+        const plan = P.decisions.learnPlan(f, state.stage, verdict);
         if (plan && plan.mode === 'silent') remember(f, plan.label);
         // "Keep (not PII)" / "Not PII" is remembered on the click itself: the question that follows only
         // offers another label instead, so skipping it (or moving on) still teaches "not PII".
         else if (plan && plan.mode === 'ask' && !plan.pii) remember(f, P.learning.NOT_PII);
       }
-      if (forgot) rerun('forgot'); else refresh();
+      // "Keep (not PII)" on a value the right side changed (Overscrubbed would be its label) means "leave it
+      // alone": it is never labeled, not even Overscrubbed. Elsewhere it means not PII (no PII label).
+      if (verdict) for (const group of byValue(fs)) setAnswer(group, isPiiVerdict(verdict) ? 'pii' : isOverscrubFinding(group[0]) ? 'leave' : 'notPii');
+      return forgot;
+    }
+    function setVerdicts(ids, verdict) {
+      if (applyVerdicts(ids, verdict)) rerun('forgot'); else refresh();
     }
 
     // The reviewer's answer to "what is it?": not PII at all, or PII with another label. It is
     // remembered and the document is checked again right away, so every other occurrence follows.
+    // The panel moves the value at once (to "Changed by you"), before the new analysis is drawn.
     function teach(ids, label) {
       const pii = label !== P.learning.NOT_PII;
       state.lastTaught = [];
       state.answersVer++;
+      const fs = [];
       for (const id of ids) {
         const f = findingById(id);
         if (!f) continue;
+        fs.push(f);
         const k = remember(f, label);
         if (k) state.lastTaught.push(k);
-        if (!pii) continue;
-        state.verdicts.set(id, P.decisions.piiAnswer(f));
+        state.verdicts.set(id, pii ? P.decisions.piiAnswer(f) : notPiiVerdict(f));
         state.reviewed.add(id);
-        if (label !== f.label) state.relabel.set(id, label);
+        if (pii && label !== f.label) state.relabel.set(id, label); else state.relabel.delete(id);
       }
+      for (const group of byValue(fs)) setAnswer(group, pii ? 'label' : 'notPii', pii ? label : '');
+      refresh();
       rerun('learned');
+    }
+
+    // After an analysis: findings are new objects with new ids. Give each one the answer already given
+    // for its value, so the panel shows it answered and every check reads the same answer.
+    function restoreAnswers(check) {
+      if (!check || !state.answers.size) return;
+      for (const f of check.findings) {
+        if (state.verdicts.has(f.id) || !P.decisions.question(f, state.stage)) continue;
+        const a = answerOfFinding(f);
+        if (!a) continue;
+        state.verdicts.set(f.id, (a.kind === 'notPii' || a.kind === 'leave') ? notPiiVerdict(f) : P.decisions.piiAnswer(f));
+        state.reviewed.add(f.id);
+        if (a.kind === 'label' && a.to !== f.label) state.relabel.set(f.id, a.to);
+      }
+    }
+
+    // "Changed by you": one row per value whose answer went against the tool, with the findings it covers now.
+    function changesList() {
+      const seen = new Set();
+      const out = [];
+      if (!state.answers.size) return out;
+      // Which findings each value key stands for, worked out once (a long task has thousands of findings).
+      const idsByKey = new Map();
+      for (const f of (state.result && state.result.findings) || []) {
+        for (const k of keysOf(f)) {
+          if (!state.answers.has(k)) continue;
+          if (!idsByKey.has(k)) idsByKey.set(k, new Set());
+          idsByKey.get(k).add(f.id);
+        }
+      }
+      for (const a of state.answers.values()) {
+        if (seen.has(a) || !a.changed) continue;
+        seen.add(a);
+        const ids = new Set();
+        for (const k of a.keys) for (const id of idsByKey.get(k) || []) ids.add(id);
+        out.push({ key: a.keys[0], text: a.text, from: a.from, to: a.to, kind: a.kind, ids: [...ids], at: a.at });
+      }
+      return out.sort((x, y) => y.at - x.at);
+    }
+    function answerByKey(key) { return state.answers.get(key) || null; }
+
+    // Undo a change: the value goes back to what the tool found (its answer and what was learned from it are forgotten).
+    function undoChange(key) {
+      const a = answerByKey(key);
+      if (!a) return;
+      const keys = new Set(a.keys);
+      for (const f of (state.result && state.result.findings) || []) {
+        if (!keysOf(f).some((k) => keys.has(k))) continue;
+        state.verdicts.delete(f.id);
+        state.reviewed.delete(f.id);
+        state.relabel.delete(f.id);
+        const t = state.taught.get(f.id);
+        if (t) { P.learning.forget(t); state.taught.delete(f.id); }
+      }
+      dropAnswer(a);
+      state.lastTaught = [];
+      state.answersVer++;
+      refresh();
+      rerun('change-undone');
+    }
+
+    // Change a changed value again: another label, or Not PII. Works also when the value has no finding any
+    // more (a "not PII" answer hides it from the checks): then only the value itself is taught.
+    function rechange(key, label) {
+      const a = answerByKey(key);
+      if (!a) return;
+      const keys = new Set(a.keys);
+      const ids = ((state.result && state.result.findings) || []).filter((f) => keysOf(f).some((k) => keys.has(k))).map((f) => f.id);
+      if (ids.length) { teach(ids, label); return; }
+      const pii = label !== P.learning.NOT_PII;
+      for (const lk of a.lkeys) P.learning.forget(lk);
+      const k = P.learning.record({ text: a.text, start: 0, end: a.text.length, label, from: a.from, source: 'reviewer' });
+      const entry = { ...a, kind: pii ? (label === a.from ? 'pii' : 'label') : 'notPii', to: label, lkeys: k ? [k] : [], at: Date.now() };
+      entry.changed = entry.kind === 'label' || (entry.kind === 'notPii' && Boolean(a.from)) || (entry.kind === 'pii' && !a.from);
+      for (const x of entry.keys) state.answers.set(x, entry);
+      state.answersVer++;
+      refresh();
+      rerun('rechanged');
     }
 
     /** Analyse the current task again (after a correction). Resolves when the new result is drawn. */
@@ -634,26 +905,129 @@
     function fillTargets() {
       const c = state.fillCache;
       if (!c || c.result !== state.result || c.answers !== state.answersVer) {
-        state.fillCache = { result: state.result, answers: state.answersVer, targets: collectAutoFillTargets() };
+        const existing = state.sticky && state.rightModel ? P.compare.readLabels(state.sticky.loc.right, state.rightModel, state.sticky.S) : [];
+        state.fillCache = { result: state.result, answers: state.answersVer, targets: collectAutoFillTargets(), existing, counts: new Map() };
       }
       return state.fillCache.targets;
     }
-    // The counts on the group buttons. A stale list is shown as it was and worked out again just
-    // after the click has been drawn, so an answer never waits for it.
-    let fillTimer = null;
-    function groupFillCount(ids) {
+
+    // ---------- Fill for one value or one label group (panel)
+
+    // The label a Fill puts on a finding: the one the reviewer picked, else what the checks suggest.
+    function labelForFill(f) {
+      const m = P.decisions.own(f) === 'L2' && f.right ? markFor(f, 'L2') : null;
+      const a = answerOfFinding(f);
+      return state.relabel.get(f.id) || (a && a.kind === 'label' ? a.to : '') || (m ? m.label : '') || f.label || '';
+    }
+
+    // Places Auto-Fill leaves alone that a Fill click still labels, because the reviewer asked for this value:
+    // "Possible PII" values, values the learned model only softened. Only where the right side shows the value
+    // itself or a replacement that keeps its format; never over a label, never against an answer.
+    function forcedTargets(ids, existing) {
+      if (!state.rightModel || !state.leftModel || !state.sticky) return [];
+      const rightText = state.rightModel.text;
+      const labels = existing || P.compare.readLabels(state.sticky.loc.right, state.rightModel, state.sticky.S);
+      const siteLabels = new Set(P.LABELS.map((l) => l.name));
+      const answers = answeredValues();
+      const out = [];
+      const free = (s, e) => !labels.some((l) => l.start < e && l.end > s) && !out.some((t) => t.start < e && t.end > s);
+      const add = (s, e, label) => {
+        for (const v of valueSpans(rightText, s, e, label)) {
+          let { start, end } = v;
+          if (label !== 'URL/Link') {
+            while (start < end && /[,.;:!?()"'[\]{}<>]/.test(rightText[start])) start++;
+            while (end > start && /[,.;:!?()"'[\]{}<>]/.test(rightText[end - 1])) end--;
+          }
+          const text = rightText.slice(start, end);
+          if (end <= start || text.replace(/[^\p{L}\p{N}]/gu, '').length < MIN_TOKEN_LENGTH) continue;
+          if (!isWordBounded(rightText, start, end) || !free(start, end) || answeredAgainst(answers, label, text)) continue;
+          out.push({ start, end, text, label, matching: false });
+        }
+      };
+      for (const id of ids) {
+        const f = findingById(id);
+        if (!f || f.category === 'TASK') continue;
+        // Labeled ✓: the value carries a real platform label here (the Auditor's suggestion marks are not read as
+        // labels any more); Fill labels the places it appears that are still unlabeled, with the same label.
+        if (f.category === 'IDENTIFIED') {
+          const label = f.rightLabel || f.label;
+          if (f.settled || !label || label === 'Overscrubbed' || !siteLabels.has(label)) continue;
+          const v = squash(f.right ? rightText.slice(f.right.start, f.right.end) : f.left ? state.leftModel.text.slice(f.left.start, f.left.end) : '');
+          if (v) for (const idx of allWordBoundedIndexes(rightText, v)) add(idx, idx + v.length, label);
+          continue;
+        }
+        if (f.settled || !P.decisions.isIssue(f)) continue;
+        const label = labelForFill(f);
+        if (!label || !siteLabels.has(label)) continue;
+        const v = state.verdicts.get(f.id);
+        if (v && !P.decisions.allowsLabel(state.stage, v, label)) continue;
+        if (f.right && f.right.end > f.right.start) {
+          if (label === 'Overscrubbed' || sameOnRight(f) || f.formatKept) { add(f.right.start, f.right.end, label); continue; }
+          const kept = F.keptFormat(rightText, f.right, f.label, f.type);
+          if (kept) add(kept.start, kept.end, label);
+          continue;
+        }
+        if (!f.left) continue;
+        const snippet = squash(state.leftModel.text.slice(f.left.start, f.left.end));
+        for (const idx of allWordBoundedIndexes(rightText, snippet)) add(idx, idx + snippet.length, label);
+      }
+      return out.sort((a, b) => a.start - b.start);
+    }
+
+    // Everything a Fill on these findings labels: Auto-Fill's own targets, then the forced ones beside them.
+    function valueFillTargets(ids) {
+      const base = fillTargets().filter(groupFilter(ids));
+      const forced = forcedTargets(ids, state.fillCache.existing);
+      // A forced place (Labeled ✓) wins over Auto-Fill's target on the same spot: it is the same label, applied anyway.
+      const keep = base.filter((b) => !forced.some((t) => t.force && t.start < b.end && t.end > b.start));
+      const extra = forced.filter((t) => t.force || !keep.some((b) => b.start < t.end && b.end > t.start));
+      return keep.concat(extra).sort((a, b) => a.start - b.start || b.end - a.end);
+    }
+
+    /**
+     * How many labels a Fill on these findings puts (0: no button). Cached per analysis and answers; a stale
+     * count is shown as it was and worked out again just after the click is drawn, so an answer never waits.
+     */
+    function valueFillCount(ids) {
+      if (state.autoFilling || !state.result) return 0;
       const c = state.fillCache;
       const fresh = c && c.result === state.result && c.answers === state.answersVer;
-      if (!fresh && !fillTimer) {
-        fillTimer = setTimeout(() => {
-          fillTimer = null;
-          if (state.autoFilling || !state.result) return;
-          fillTargets();
-          renderPanel();
-        }, 60);
+      const k = ids.join(' ');
+      if (!fresh) {
+        if (!fillTimer) {
+          fillTimer = setTimeout(() => {
+            fillTimer = null;
+            if (state.autoFilling || !state.result) return;
+            fillTargets();
+            renderPanel();
+          }, 60);
+        }
+        return c && c.result === state.result && c.counts.has(k) ? c.counts.get(k) : 0;
       }
-      return c && c.result === state.result ? c.targets.filter(groupFilter(ids)).length : 0;
+      if (!c.counts.has(k)) c.counts.set(k, valueFillTargets(ids).length);
+      return c.counts.get(k);
     }
+
+    // A Fill click is a "yes, this label" for the findings not answered yet; answered ones keep their answer
+    // ("Keep (not PII)" / "Not PII" ones are never filled). Then their values are labeled on the page.
+    function fillValues(ids) {
+      if (state.autoFilling) { state.autoFilling = false; return; }
+      const byVerdict = new Map();
+      for (const id of ids) {
+        const f = findingById(id);
+        if (!f || state.verdicts.has(id) || !P.decisions.question(f, state.stage)) continue;
+        const label = labelForFill(f);
+        // Overscrubbed by Fill records no answer: "Keep" would mean "leave it alone" and stop the label.
+        if (!label || label === 'Overscrubbed') continue;
+        const v = P.decisions.piiAnswer(f);
+        if (!byVerdict.has(v)) byVerdict.set(v, []);
+        byVerdict.get(v).push(id);
+      }
+      for (const [v, list] of byVerdict) applyVerdicts(list, v);
+      fillTargets();
+      return runAutoFill(valueFillTargets(ids));
+    }
+    let fillTimer = null;
 
     // Finding ids include the category and label, so a finding that changed after a correction gets a
     // new id. Carry the answer over to the finding on the same original text.
@@ -676,6 +1050,214 @@
 
     const { autoKey } = P.siteObserver;   // the comparison itself: page/site-observer.js
 
+    // ---------- labels our automation put on the page (Auto-Fill, Fill, Auto-Apply), for Remove
+
+    // Kept per task in the extension's own storage, as hashes only (no document text), so a reload keeps them.
+    const AUTO_STORE = 'piiraAutoApplied';
+    const AUTO_TASKS_MAX = 40;
+    let autoSaveTimer = null;
+    function loadAutoApplied(taskKey) {
+      state.autoHashes = new Set();
+      try {
+        chrome.storage.local.get(AUTO_STORE, (v) => {
+          const all = (v && v[AUTO_STORE]) || {};
+          if (state.taskKey !== taskKey || !all[taskKey]) return;
+          state.autoHashes = new Set(all[taskKey].k || []);
+          if (state.result) renderPanel();
+        });
+      } catch (e) { /* storage unavailable: this page only */ }
+    }
+    function saveAutoApplied() {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = setTimeout(() => {
+        const taskKey = state.taskKey;
+        try {
+          chrome.storage.local.get(AUTO_STORE, (v) => {
+            const all = (v && v[AUTO_STORE]) || {};
+            if (state.autoHashes.size) all[taskKey] = { t: Date.now(), k: [...state.autoHashes].slice(-3000) };
+            else delete all[taskKey];
+            const keys = Object.keys(all).sort((a, b) => all[b].t - all[a].t);
+            for (const k of keys.slice(AUTO_TASKS_MAX)) delete all[k];
+            chrome.storage.local.set({ [AUTO_STORE]: all });
+          });
+        } catch (e) { /* storage unavailable */ }
+      }, 400);
+    }
+    function noteAuto(label, text) {
+      const k = autoKey(label, text);
+      state.autoApplied.add(k);
+      state.autoRemoved.delete(k);
+      state.autoHashes.add(P.util.hash(k));
+      saveAutoApplied();
+    }
+    function forgetAuto(k) {
+      state.autoApplied.delete(k);
+      state.autoHashes.delete(P.util.hash(k));
+      saveAutoApplied();
+    }
+    const isAuto = (label, text) => {
+      const k = autoKey(label, text);
+      return state.autoApplied.has(k) || state.autoHashes.has(P.util.hash(k));
+    };
+    // Findings in the list whose label on the page our automation put there.
+    function autoLabeledIds() {
+      const out = new Set();
+      if (!state.result || !state.rightModel || (!state.autoApplied.size && !state.autoHashes.size)) return out;
+      for (const f of state.result.findings) {
+        const label = f.rightLabel || (f.category === 'IDENTIFIED' ? f.label : '');
+        if (!label || !f.right) continue;
+        if (isAuto(label, state.rightModel.text.slice(f.right.start, f.right.end))) out.add(f.id);
+      }
+      return out;
+    }
+
+    // ---------- Fix: a label on the page that should be another one ("IP Address" → "IPv6 Address")
+
+    /**
+     * The label each wrongly labeled finding should get, by finding id: the reviewer's own pick, else the
+     * detected type. Only findings the label check is sure about (status "wrong", not "Check it"), never one
+     * answered "Not PII" / "Keep", and only to a label the site has.
+     */
+    function fixTargets() {
+      const out = new Map();
+      if (!state.result || !state.rightModel) return out;
+      const siteLabels = new Set(P.LABELS.map((l) => l.name));
+      let answers = null;
+      for (const f of state.result.findings) {
+        if (f.status !== 'wrong' || !f.right || !f.rightLabel || P.decisions.own(f) !== 'L1') continue;
+        const to = labelForFill(f);
+        if (!to || to === f.rightLabel || to === 'Overscrubbed' || !siteLabels.has(to)) continue;
+        const v = state.verdicts.get(f.id);
+        if (v && !P.decisions.allowsLabel(state.stage, v, to)) continue;
+        answers = answers || answeredValues();
+        if (answeredAgainst(answers, to, state.rightModel.text.slice(f.right.start, f.right.end))) continue;
+        out.set(f.id, to);
+      }
+      return out;
+    }
+
+    /**
+     * Fix these findings' labels on the site. One pass per distinct value and label: the site's edit popup changes
+     * the label in one step ("matching" ticked when the value carries it in several places); where the popup cannot,
+     * the label is removed and the right one applied. Fast like Remove (20 ms checks, one analysis at the end), and
+     * the fixes are not learned as the reviewer's answers. Pauses while the Auditor is labeling.
+     */
+    async function fixWrongLabels(ids) {
+      if (state.autoFilling) { state.autoFilling = false; return; }
+      if (!state.sticky || !state.rightModel) return;
+      const targets = fixTargets();
+      const norm = (s) => squash(s).toLowerCase();
+      const groups = new Map();
+      for (const id of ids) {
+        const f = findingById(id);
+        const to = targets.get(id);
+        if (!f || !to) continue;
+        const text = state.rightModel.text.slice(f.right.start, f.right.end);
+        const k = `${f.rightLabel}|${norm(text)}|${to}`;
+        if (!groups.has(k)) groups.set(k, { from: f.rightLabel, to, text });
+        // Fix is the reviewer's "yes, it is this label": recorded like a Fill.
+        if (!state.verdicts.has(id)) applyVerdicts([id], P.decisions.piiAnswer(f));
+      }
+      if (!groups.size) {
+        setFillLabel('Nothing to fix');
+        setTimeout(() => setFillLabel(FILL_IDLE), 2000);
+        return;
+      }
+      state.autoFilling = true;
+      hideTip();
+      let fixed = 0;
+      let failed = 0;
+      let i = 0;
+      try {
+        for (const g of groups.values()) {
+          i++;
+          if (!state.autoFilling || !(await auditorFree())) break;
+          setFillLabel(`Fixing ${i}/${groups.size} · click to stop`);
+          const same = (l) => l.el && l.label === g.from && norm(l.text) === norm(g.text);
+          // The new label is ours (so the label watcher does not learn it), the old one went by our hand.
+          state.autoApplied.add(autoKey(g.to, g.text));
+          state.autoRemoved.add(autoKey(g.from, g.text));
+          for (let guard = 0; guard < 60 && state.autoFilling; guard++) {
+            const live = liveRight();
+            const before = live.labels.filter(same);
+            if (!before.length) break;
+            const hit = before[0];
+            let ok = await P.siteLabeler.changeAnnotation(hit.el, g.to, before.length > 1);
+            if (!ok && (await P.siteLabeler.removeAnnotation(hit.el, false))) {
+              // No label list in the edit popup: take the label off, then put the right one on the same words.
+              const again = liveRight();
+              const range = resolveTargetRange({ start: hit.start, end: hit.end, text: hit.text, label: g.to }, again);
+              ok = Boolean(range) && (await applySingleAnnotation(range, g.to, false));
+            }
+            const left = liveRight().labels.filter(same).length;
+            if (!ok || left >= before.length) { failed++; break; }
+            fixed += before.length - left;
+          }
+          noteAuto(g.to, g.text);
+        }
+      } finally {
+        state.autoFilling = false;
+        setFillLabel(`✓ Fixed ${fixed}${failed ? ` · ${failed} failed` : ''}`);
+        setTimeout(() => setFillLabel(FILL_IDLE), 3500);
+        analyze('auto-fix', true);
+      }
+    }
+
+    /**
+     * Remove labels our automation put on the page (Labeled ✓ → Remove / Remove all). One pass per distinct value:
+     * the site's "matching" box takes every place of that value at once, so 40 labels on 6 values are 6 clicks.
+     * No re-analysis between values (one at the end), no fixed waits, and it pauses while the Auditor is labeling.
+     * Only labels Auto-Fill / Fill / Auto-Apply applied; the reviewer's own labels are never touched.
+     */
+    async function removeAutoLabels(ids) {
+      if (state.autoFilling) { state.autoFilling = false; return; }
+      if (!state.sticky || !state.rightModel) return;
+      const norm = (s) => squash(s).toLowerCase();
+      const values = new Map();
+      for (const id of ids) {
+        const f = findingById(id);
+        if (!f || !f.right) continue;
+        const label = f.rightLabel || f.label;
+        const text = state.rightModel.text.slice(f.right.start, f.right.end);
+        if (!label || !isAuto(label, text)) continue;
+        const k = autoKey(label, text);
+        if (!values.has(k)) values.set(k, { label, text });
+      }
+      if (!values.size) {
+        setFillLabel('Nothing to remove');
+        setTimeout(() => setFillLabel(FILL_IDLE), 2000);
+        return;
+      }
+      state.autoFilling = true;
+      hideTip();
+      let removed = 0;
+      let failed = 0;
+      let i = 0;
+      try {
+        for (const [k, v] of values) {
+          i++;
+          if (!state.autoFilling || !(await auditorFree())) break;
+          setFillLabel(`Removing ${i}/${values.size} · click to stop`);
+          state.autoRemoved.add(k);
+          const same = (l) => l.el && l.label === v.label && norm(l.text) === norm(v.text);
+          for (let guard = 0; guard < 60 && state.autoFilling; guard++) {
+            const before = liveRight().labels.filter(same);
+            if (!before.length) break;
+            const ok = await P.siteLabeler.removeAnnotation(before[0].el, before.length > 1);
+            const left = liveRight().labels.filter(same).length;
+            if (!ok || left >= before.length) { failed++; break; }   // nothing went: leave this value as it is
+            removed += before.length - left;
+          }
+          forgetAuto(k);
+        }
+      } finally {
+        state.autoFilling = false;
+        setFillLabel(`✓ Removed ${removed}${failed ? ` · ${failed} failed` : ''}`);
+        setTimeout(() => setFillLabel(FILL_IDLE), 3500);
+        analyze('auto-remove', true);
+      }
+    }
+
     // The original value behind a span of the right document: the finding there (its text in the
     // original), so the answer applies to what the detectors read. Without one, the right text itself.
     function valueAt(rightText, start, end, needFinding) {
@@ -697,7 +1279,7 @@
      */
     function learnFromSiteLabels(before, after, rightText) {
       let learned = 0;
-      for (const { span, answer } of P.siteObserver.diff(before, after, state.autoApplied)) {
+      for (const { span, answer } of P.siteObserver.diff(before, after, state.autoApplied, state.autoRemoved)) {
         // Overscrubbed is about the right side's replacement: it says the original behind it is not PII,
         // so it needs the finding that links the two.
         const over = answer === 'Overscrubbed';
@@ -837,7 +1419,7 @@
     const rangeHasLabel = (range) => P.siteLabeler.rangeHasLabel(range, state.sticky && state.sticky.S.rightLabelSpan, state.sticky && state.sticky.loc.right);
 
     function liveRight() {
-      const ignore = (state.sticky.S.ignoreInText || []).join(',');
+      const ignore = ignoreSel(state.sticky.S);
       const model = P.textModel.build(state.sticky.loc.right, ignore);
       let labels = [];
       try { labels = P.compare.readLabels(state.sticky.loc.right, model, state.sticky.S); } catch (err) { labels = []; }
@@ -851,21 +1433,28 @@
     function answeredValues() {
       const notPii = new Set();
       const pii = new Set();
+      const leave = new Set();   // "Keep" on a changed value: leave it alone, no label at all (Overscrubbed included)
+      // Answers by value first: they outlive the findings they were given on.
+      for (const [k, a] of state.answers) (a.kind === 'leave' ? leave : a.kind === 'notPii' ? notPii : pii).add(k);
       for (const f of (state.result && state.result.findings) || []) {
         const v = state.verdicts.get(f.id);
         if (!v) continue;
-        const set = v === 'yes' || v === 'redact' ? pii : notPii;
+        const set = v === 'yes' || v === 'redact' ? pii : isOverscrubFinding(f) ? leave : notPii;
         if (f.right && state.rightModel) set.add(valueKey(state.rightModel.text.slice(f.right.start, f.right.end)));
         if (f.left && state.leftModel) set.add(valueKey(state.leftModel.text.slice(f.left.start, f.left.end)));
         if (f.text) set.add(valueKey(f.text));
       }
       notPii.delete('');
       pii.delete('');
-      return { notPii, pii };
+      leave.delete('');
+      return { notPii, pii, leave };
     }
-    // Does an answer rule out putting `label` on this text? Not PII stops a PII label; PII stops Overscrubbed.
-    const answeredAgainst = (answers, label, text) =>
-      (label === 'Overscrubbed' ? answers.pii : answers.notPii).has(valueKey(text));
+    // Does an answer rule out putting `label` on this text? Not PII stops a PII label; PII stops Overscrubbed;
+    // "Keep" on a changed value stops both.
+    const answeredAgainst = (answers, label, text) => {
+      const k = valueKey(text);
+      return answers.leave.has(k) || (label === 'Overscrubbed' ? answers.pii : answers.notPii).has(k);
+    };
 
     function collectAutoFillTargets() {
       if (!state.rightModel || !state.leftModel || !state.sticky) return [];
@@ -897,7 +1486,8 @@
         let j = i;
         while (j < rightText.length && !/[\s"'<>`()]/.test(rightText[j])) j++;
         const tok = cleanUrlStr(rightText.slice(i, j));
-        if (tok && URL_LIKE_PIECE_RE.test(tok)) {
+        // "name@site.com" is an email, not a (partly scrubbed) link: it must stay free for its own label.
+        if (tok && URL_LIKE_PIECE_RE.test(tok) && !looksLikeEmail(tok.replace(/^mailto:/i, ''))) {
           // Placeholder, whitelisted and registry links are not PII even when unchanged (detectors/url.js).
           rightUrlTokens.push({ start: i, end: i + tok.length, clean: tok, exactLeak: leftUrls.has(tok) && !OVERSCRUB_TOKEN_RE.test(tok) && !P.isPublicUrl(tok) });
         }
@@ -922,6 +1512,8 @@
         if (end <= start) return;
 
         const slice = rightText.slice(start, end);
+        // A label the reviewer picked for this value replaces the detected one (a dead link → Business Name too).
+        label = relabeled(slice, label);
         if (slice.replace(/[^\p{L}\p{N}]/gu, '').length < MIN_TOKEN_LENGTH) return;
         if (PROTOCOL_OR_TLD_RE.test(slice) && !(inSentence && /^[\p{L}\p{N}]/u.test(slice) && !/^(?:https?|ftp|www)$/i.test(slice))) return;
 
@@ -938,14 +1530,21 @@
         return true;
       };
 
+      const relabeled = (text, label) => {
+        if (label === 'Overscrubbed') return label;
+        const a = answerOf(text);
+        return a && a.kind === 'label' && siteLabels.has(a.to) ? a.to : label;
+      };
       const push = (start, end, label) => {
-        if (typeof start !== 'number' || typeof end !== 'number' || end <= start || !siteLabels.has(label)) return;
+        if (typeof start !== 'number' || typeof end !== 'number' || end <= start) return;
+        label = relabeled(rightText.slice(start, end), label);
+        if (!siteLabels.has(label)) return;
         const fullSlice = cleanUrlStr(rightText.slice(start, end));
         if (!fullSlice || PROTOCOL_OR_TLD_RE.test(fullSlice)) return;
         // The whole value was answered (its words one by one are checked again below).
         if (answeredAgainst(answers, label, rightText.slice(start, end))) return;
 
-        if (label === 'URL/Link' || URL_LIKE_PIECE_RE.test(fullSlice)) {
+        if (label === 'URL/Link' || (URL_LIKE_PIECE_RE.test(fullSlice) && !looksLikeEmail(fullSlice))) {
           if (leftUrls.has(fullSlice) && !OVERSCRUB_TOKEN_RE.test(fullSlice)) {
             const idx = rightText.indexOf(fullSlice, start);
             if (idx !== -1) pushSingleSpan(idx, idx + fullSlice.length, 'URL/Link');
@@ -1036,9 +1635,10 @@
 
     function resolveTargetRange(t, live) {
       const txt = live.model.text;
-      const free = (s, e) => !live.labels.some((l) => l.start < e && l.end > s);
+      // A forced target (Fill in Labeled ✓) is applied even where a label already shows on the page.
+      const free = (s, e) => t.force || !live.labels.some((l) => l.start < e && l.end > s);
 
-      const unlabeled = (r) => (r && !rangeHasLabel(r) ? r : null);
+      const unlabeled = (r) => (r && (t.force || !rangeHasLabel(r)) ? r : null);
 
       if (txt.slice(t.start, t.end) === t.text && isWordBounded(txt, t.start, t.end)) {
         if (!free(t.start, t.end)) return null;
@@ -1056,18 +1656,36 @@
     function setFillLabel(text) { panel.setAutoFillLabel(text); }
     const FILL_IDLE = 'Auto-Fill PII';
 
+    // The site has one label dialog. While the PeakTalent Auditor's "Label all" uses it, our labeling waits (its
+    // button and ours would fight over the dialog and put labels in the wrong place). Resolves false when the
+    // Auditor is still busy after a while, or the reviewer pressed stop.
+    async function auditorFree() {
+      if (!P.coexist || !P.coexist.busy()) return true;
+      const until = Date.now() + 45000;
+      while (P.coexist.busy() && Date.now() < until) {
+        if (!state.autoFilling) return false;
+        setFillLabel('Waiting for the Auditor… · click to stop');
+        await sleep(400);
+      }
+      if (P.coexist.busy()) return false;
+      await sleep(500);   // let its last dialog close
+      return true;
+    }
+
     /** Label the issues on the page. `only` (optional) keeps some targets, e.g. the value just added. */
     async function runAutoFill(only) {
       if (state.autoFilling) {
         state.autoFilling = false;
         return;
       }
+      if (state.largeKey) return;   // a large document is skipped: nothing to fill
       if (!state.rightModel || !state.sticky) {
         panel.showStatus('Wait for document analysis to finish before running Auto-Fill.');
         return;
       }
 
-      const targets = collectAutoFillTargets().filter(typeof only === 'function' ? only : () => true);
+      // `only`: a filter on Auto-Fill's targets, or the exact targets (a Fill on one value or group).
+      const targets = Array.isArray(only) ? only : collectAutoFillTargets().filter(typeof only === 'function' ? only : () => true);
       if (!targets.length) {
         setFillLabel('Nothing to fill');
         setTimeout(() => setFillLabel(FILL_IDLE), 2000);
@@ -1078,10 +1696,12 @@
       hideTip();
       let applied = 0;
       let failed = 0;
+      let waited = false;
       try {
         for (let i = 0; i < targets.length; i++) {
           if (!state.autoFilling) break;
           const t = targets[i];
+          if (!(await auditorFree())) { waited = true; break; }
           setFillLabel(`Filling ${i + 1}/${targets.length} · click to stop`);
           const live = liveRight();
           state.rightModel = live.model;
@@ -1089,12 +1709,12 @@
           const range = resolveTargetRange(t, live);
           if (!range) continue;
           const ok = await applySingleAnnotation(range, t.label, t.matching);
-          if (ok) { applied++; state.autoApplied.add(autoKey(t.label, t.text)); } else failed++;
+          if (ok) { applied++; noteAuto(t.label, t.text); } else failed++;
           await sleep(160);
         }
       } finally {
         state.autoFilling = false;
-        setFillLabel(`✓ Filled ${applied}${failed ? ` · ${failed} failed` : ''}`);
+        setFillLabel(waited && P.coexist.busy() ? `Paused: the Auditor is labeling · ${applied} filled` : `✓ Filled ${applied}${failed ? ` · ${failed} failed` : ''}`);
         setTimeout(() => setFillLabel(FILL_IDLE), 3500);
         analyze('auto-fill-complete', true);
       }
@@ -1130,6 +1750,9 @@
         info: state.info.filter((i) => i.key !== 'no-labels'),
         layout: state.layout,
         relabel: state.relabel,
+        changes: changesList(),
+        autoIds: autoLabeledIds(),
+        fixes: fixTargets(),
         learning: { ...P.learning.summary(), canUndo: state.lastTaught.length > 0 },
         cloud: P.cloud.state,
         labelSet: { pref: state.labelSetPref || 'auto', active: P.labelSet(), detected: Boolean(state.goldenPage) },
@@ -1188,7 +1811,8 @@
           if (isAnnotatedOnRight(f.right.start, f.right.end)) continue;
           const m = markFor(f, check);
           if (!m) continue;
-          const label = state.relabel.get(f.id) || m.label;
+          const ans = m.label !== 'Overscrubbed' ? answerOfFinding(f) : null;
+          const label = state.relabel.get(f.id) || (ans && ans.kind === 'label' ? ans.to : m.label);
           // The same value answered elsewhere in the list ("Keep (not PII)" on another LinkedIn): no mark.
           if (answeredAgainst(answers, label, state.rightModel.text.slice(f.right.start, f.right.end))) continue;
           const note = label !== m.label ? `You chose ${label}.` : m.note;
@@ -1247,8 +1871,28 @@
       });
     }
 
+    // The platform's own count under the documents ("24 annotations"), or null when the page shows none.
+    function pageAnnotationCount() {
+      const loc = state.sticky && state.sticky.loc;
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const m = /^\s*(\d[\d,]*)\s+annotations?\s*$/i.exec(n.data);
+        if (!m) continue;
+        const el = n.parentElement;
+        if (!el || panel.contains(el) || (loc && (loc.left.contains(el) || loc.right.contains(el)))) continue;
+        return Number(m[1].replace(/,/g, ''));
+      }
+      return null;
+    }
+
     function notices(source, labelCount) {
       const out = [];
+      // Labels drawn on the page that the platform does not count: another extension's marks.
+      const saved = labelCount ? pageAnnotationCount() : null;
+      if (saved !== null && saved < labelCount) {
+        out.push({ key: 'unsaved-labels', title: `The page shows ${labelCount} label${labelCount > 1 ? 's' : ''}, but the platform counts ${saved} annotation${saved === 1 ? '' : 's'}.`,
+          details: ['Some labels on the page are not saved on the platform yet. Marks drawn by the PeakTalent Auditor are already left out; if this stays, refresh the page.'] });
+      }
       if (source === 'auto') {
         out.push({ key: 'auto', title: 'Document panels were found automatically.',
           details: ['Check them with “Show panels” under Page setup, then press “Looks right — save”. If they are wrong, use “Set up manually”.'] });
@@ -1296,6 +1940,44 @@
       }
     }
 
+    // ---------- very large documents: skipped, so the page stays usable (two extensions on one huge file froze it)
+
+    const LARGE_CHARS = 250000;   // both documents together (about 38,000 words)
+    const largeKeyOf = (loc) => location.pathname + '|' + (P.fileHint.findOnPage(document, [loc.left, loc.right]) || document.title || '');
+    /** True when this task is too large to check: then it is shown as skipped and nothing else runs. */
+    function largeGuard(layout, reason, force) {
+      const { loc } = layout;
+      const key = largeKeyOf(loc);
+      if (state.largeOk === key) return false;   // "Analyze anyway" for this task
+      // Already skipped: page changes (the Auditor redrawing its marks) cost nothing more until the task changes.
+      if (state.largeKey === key && !force && reason !== 'url' && layout === state.sticky) return true;
+      const chars = (loc.left.textContent || '').length + (loc.right.textContent || '').length;
+      const scrolls = P.triage ? P.triage.scrollsOf(loc.right) : 0;
+      if (chars < LARGE_CHARS && scrolls < (P.triage ? P.triage.MAX_SCROLLS : 15)) {
+        if (state.largeKey) state.largeKey = null;
+        return false;
+      }
+      enterLarge(layout, key, { chars, scrolls });
+      return true;
+    }
+    function enterLarge(layout, key, size) {
+      state.largeKey = key;
+      state.sticky = layout;
+      // Let go of everything an analysis holds (text models, detections, alignments, highlights).
+      Object.assign(state, { result: null, l1: null, l1id: null, l2: null, detCache: null, alignCache: {}, leftModel: null,
+        rightModel: null, signature: null, rightLabels: [], detections: [], fillCache: null, lastRun: null, taskKey: null });
+      P.highlight.clear();
+      if (P.labelTags && P.labelTags.clear) P.labelTags.clear();
+      tip.marks = [];
+      hideTip();
+      const words = Math.round(size.chars / 2 / 6.5);   // one document's words, roughly
+      const reason = size.scrolls >= P.triage.MAX_SCROLLS
+        ? `Skipped: the document is very large (about ${Math.round(size.scrolls)} scrolls).`
+        : `Skipped: the document is very large (about ${words.toLocaleString()} words).`;
+      panel.showLarge({ scrolls: size.scrolls, words, reason });
+      console.debug(`[PII Review Automation] large document skipped: ${size.chars} characters, ${size.scrolls.toFixed(1)} scrolls`);
+    }
+
     function analyze(reason, force) {
       if (state.picking || state.autoFilling) return;
       clearTimeout(state.retryTimer);
@@ -1307,10 +1989,13 @@
         if (!withinGrace(force)) notFound(layout.loc);
         return;
       }
+      // A very large document is skipped (a PASS by the guidelines) before any heavy work: no labels read,
+      // no text models, no detection, no highlights. Measured with the browser's own text length.
+      if (largeGuard(layout, reason, force)) return;
       P.layout.findLabels(layout);
       const { loc, S, source, layer } = layout;
 
-      const ignore = (S.ignoreInText || []).join(',');
+      const ignore = ignoreSel(S);
       const reuse = (model, el, dirty) => !force && !dirty && layout === state.sticky && model && model.root === el;
       const leftModel = reuse(state.leftModel, loc.left, state.dirtyLeft) ? state.leftModel : P.textModel.build(loc.left, ignore);
       const rightModel = reuse(state.rightModel, loc.right, state.dirtyRight) ? state.rightModel : P.textModel.build(loc.right, ignore);
@@ -1357,8 +2042,12 @@
         state.taskKey = hashOf(leftModel);
         state.reviewed.clear();
         state.verdicts.clear();
+        state.relabel.clear();
+        state.answers.clear();
         state.answersVer++;
         state.autoApplied.clear();
+        state.autoRemoved.clear();
+        loadAutoApplied(state.taskKey);
         state.siteLearned = 0;
       }
 
@@ -1478,6 +2167,41 @@
         Object.assign(f, { category: 'REDACTED_OK', note: `The ${f.type} was replaced on the right: correct.` });
         l2.stats.byCategory.REDACTED_OK = (l2.stats.byCategory.REDACTED_OK || 0) + 1;
       }
+      // Entity Marking guide 3.5 / 3.6: an email (or IFSC code) on the right is labeled as one, valid or not,
+      // even where the original was not detected as one ("Delivered-To: abhishek@growthx.club" →
+      // "ravindra@delttechast.club"). A changed piece of it is the email, never Overscrubbed. One finding
+      // per email: the comparison may have split it in pieces ("ravindra", "delttechast.club").
+      const formatAt = new Set();
+      l2.findings = l2.findings.filter((f) => {
+        if (!f.right || !(f.category === 'OVER_REDACTED' || f.category === 'UNKNOWN_TEXT' || f.category === 'UNSURE')) return true;
+        const rt = rightModel.text;
+        let family = 'email';
+        let t = F.tokenAt(rt, f.right.start, f.right.end, 'email');
+        if (!F.isEmailAt(rt, t.start, t.end)) {
+          family = 'ifsc';
+          t = F.tokenAt(rt, f.right.start, f.right.end, 'ifsc');
+          if (!F.isIfsc(rt.slice(t.start, t.end))) return true;
+        }
+        const rv = rt.slice(t.start, t.end);
+        // The original behind it, as a whole value when it is one too.
+        const lt = f.left ? F.tokenAt(leftModel.text, f.left.start, f.left.end, family) : null;
+        const lv = lt ? leftModel.text.slice(lt.start, lt.end) : '';
+        // The very same value as on the left is a leak the redaction check already reports.
+        if (lv && squash(lv) === squash(rv)) return true;
+        if (lt && (family === 'email' ? F.isEmail(lv) : F.isIfsc(lv))) { f.left = { start: lt.start, end: lt.end }; f.text = lv; }
+        l2.stats.byCategory[f.category]--;
+        const at = `${t.start}-${t.end}`;
+        if (formatAt.has(at)) return false;
+        formatAt.add(at);
+        const label = P.labelOfType(family === 'email' ? 'Email Address' : 'Indian IFSC Code');
+        Object.assign(f, {
+          category: 'LEAKAGE', label, type: family === 'email' ? 'Email Address' : 'Indian IFSC Code', right: { start: t.start, end: t.end },
+          formatKept: family, suggest: 'redact', isDate: false,
+          note: `“${squash(rv).slice(0, 80)}” on the right is in ${family === 'email' ? 'email' : 'IFSC code'} format: label it ${label}, not Overscrubbed (guide: valid or not, it is marked).`,
+        });
+        l2.stats.byCategory.LEAKAGE = (l2.stats.byCategory.LEAKAGE || 0) + 1;
+        return true;
+      });
       l2.findings = l2.findings.filter((f) => {
         if ((f.category === 'OVER_REDACTED' || f.category === 'UNKNOWN_TEXT' || f.category === 'UNSURE') && notReallyOverscrubbed(f)) {
           l2.stats.byCategory[f.category]--;
@@ -1485,6 +2209,22 @@
         }
         return true;
       });
+      // Entity Marking guide (3.3, 3.5, 3.6): reviewers label what the right document shows. A replaced email,
+      // phone number or IFSC code whose replacement keeps the format ("abhishek@growthx.club" → "rahul@zenvo.in")
+      // still gets its label, valid or not. Gibberish ("xk2@@", "[EMAIL]", "XXXX") keeps no format: done, as before.
+      for (const f of l2.findings) {
+        if (!f.left || !f.right || !(f.category === 'REDACTED_OK' || SCRUBBED_BADLY.has(f.category))) continue;
+        const kept = F.keptFormat(rightModel.text, f.right, f.label, f.type);
+        if (!kept) continue;
+        const rv = rightModel.text.slice(kept.start, kept.end);
+        if (squash(rv) === squash(leftModel.text.slice(f.left.start, f.left.end))) continue;   // unchanged: a leak, handled already
+        l2.stats.byCategory[f.category]--;
+        Object.assign(f, {
+          category: 'LEAKAGE', label: kept.label, right: { start: kept.start, end: kept.end }, formatKept: kept.family, suggest: 'redact',
+          note: `Scrubbed to “${squash(rv).slice(0, 80)}”, which still has the ${kept.family === 'email' ? 'email' : kept.family === 'ifsc' ? 'IFSC code' : 'phone number'} format: label it ${kept.label} (guide: valid or not, it is marked).`,
+        });
+        l2.stats.byCategory.LEAKAGE = (l2.stats.byCategory.LEAKAGE || 0) + 1;
+      }
       // A value the right side already replaced is done, whatever its label and however it was replaced
       // (shared, another kind, masked), company names included: no mark, no label suggestion on either
       // side, and it counts as redacted.
@@ -1506,6 +2246,14 @@
       const l1id = P.identify.fromCompare(l1);
       carryAnswers(state.l1id, l1id);
       carryAnswers(state.l2, l2);
+      restoreAnswers(l1id);
+      restoreAnswers(l2);
+      // Answers kept under ids of findings that no longer exist are dropped: ids are rebuilt from the category,
+      // label and place, so an old id can come back later (after an Undo) and bring a stale answer with it.
+      // The answer itself lives on by value (state.answers).
+      const live = new Set(l1id.findings.concat(l2.findings).map((f) => f.id));
+      for (const m of [state.verdicts, state.relabel, state.taught]) for (const id of [...m.keys()]) if (!live.has(id)) m.delete(id);
+      for (const id of [...state.reviewed]) if (!live.has(id)) state.reviewed.delete(id);
       state.learnStats = learned.stats;
 
       Object.assign(state, {
@@ -1529,9 +2277,12 @@
         (hint ? `, file type: ${hint.type}` : ''));
     }
 
+    // The on-device model is the heaviest step (several threads for many windows): long documents get the rules
+    // only, so the page stays responsive next to other extensions.
+    const MODEL_MAX_CHARS = 80000;
     async function modelPass(cache, text) {
       cache.model = { status: 'off' };
-      if (!state.modelOn) return;
+      if (!state.modelOn || text.length > MODEL_MAX_CHARS) return;
       cache.model = { status: 'loading' };
       const showStatus = (status) => {
         if (state.detCache !== cache) return;

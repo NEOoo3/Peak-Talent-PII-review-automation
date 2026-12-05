@@ -118,14 +118,18 @@ Applied by `content.js` after the label check and the redaction check.
 | Situation | Result |
 |---|---|
 | PII on the left appears **unchanged** on the right | **PII still visible**: label it (Auto-Fill does) |
-| PII **replaced** on the right, by any value, well or badly | **Redacted correctly**: no mark, no label suggestion, on either side |
+| An **email, phone number or IFSC code replaced** by a value that **keeps the format** (`abhishek@growthx.club` → `rahul@zenvo.club`, `+91 99012 34871` → `+91 91234 56789`, `HDFC0001234` → `ICIC0005678`) | **PII still visible** ("Scrubbed, still an email"): label the replacement, valid or not (*Entity Marking* guide 3.3, 3.5, 3.6). Golden: Indian Mobile Number for +91 / 10 digits, else International Phone Number |
+| The same replaced with **gibberish** (`xk2@@`, `[EMAIL]`, `XXXX XXXX`) | Redacted correctly: nothing to label |
+| PII **replaced** on the right, by any other value, well or badly | **Redacted correctly**: no mark, no label suggestion, on either side |
 | A **name replaced by another name** ("Rahul and Uday" → "Pavan and Amit") | Redacted correctly, even for lone first names |
 | A **link changed anywhere** (`app.read.ai/…/01M0…` → `app.galeorysum.ai/…/24D2…`) | Redacted correctly. Only the identical link is a leak |
 | A **prefixed ID changed** (`card_1NqX…` → `card_7PbR…`) | Redacted correctly |
 | A **date, month or year** replaced (`May 2025` → `Mje 1523`, `2025` → `1523`) | **Overscrubbed**, unless it is a date of birth |
 | A **date of birth** replaced (`DOB: 14/08/1989`, `Born on 3 March 1990`) | Redacted correctly |
 | Text that is not PII replaced | **Overscrubbed** (digit-for-digit swaps excepted) |
-| A value the reviewer marked **Not PII** | Not flagged again in any later document |
+| A word changed only by an **`=` sign** added, dropped or moved (`color` → `colo=r`), or cut by an email soft line break in another place (`c=⏎ellpadding` vs `ce=⏎llpadding`) | Not Overscrubbed: left as it is |
+| A value the reviewer marked **Not PII** / **Keep** | Never labeled by Auto-Fill, a group Fill or a value Fill, anywhere in the task, also after re-analysis; not flagged again in any later document |
+| A value the reviewer gave **another label** | Every place it appears gets that label (Auto-Fill and Fill) |
 
 A date counts as a date of birth when:
 - it was detected as one,

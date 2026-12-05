@@ -87,6 +87,10 @@ Requires Chrome 105 or later (Manifest V3, CSS Custom Highlight API, offscreen d
 | Open the review panel | Click the **PII** button at the bottom right |
 | Label everything | **Auto-Fill PII**, or **Alt + A** (Option + A on Mac) |
 | Label one group | **Fill N** on a group header in the panel |
+| Label one value | **Fill** on the value in the panel |
+| Fix a wrong label | **Fix → <label>** on the value, **Fix N** on a group, or **Fix all** under the summary |
+| Undo Auto-Fill | Labeled ✓ → **Remove** (a value), **Remove N** (a group) or **Remove all** (only labels Auto-Fill put there) |
+| Fix an answer | **Changed by you** (end of the panel): **Undo**, or **Change…** to another label or Not PII |
 | Label one value | Hover a marked word on the right → **Auto-Apply** |
 | Answer a finding | **Redact (PII)** / **Keep (not PII)** (or the label buttons) in the panel, which teaches the extension |
 | Check any text | Select it in either document |

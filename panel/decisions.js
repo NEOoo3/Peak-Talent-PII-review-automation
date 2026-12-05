@@ -136,7 +136,9 @@
   function allowsLabel(stage, verdict, label) {
     if (!verdict) return true;
     const saysPii = verdict === 'yes' || verdict === 'redact';
-    return label === 'Overscrubbed' ? !saysPii : saysPii;
+    // Overscrubbed is put only on a value nobody answered (or by a Fill click): "Redact (PII)" says it was
+    // PII, and "Keep (not PII)" means "leave it alone", so either answer stops it.
+    return label === 'Overscrubbed' ? false : saysPii;
   }
 
   /** A two- or three-word status shown on the item's first line; the full note is under Details. */
@@ -148,7 +150,8 @@
         check: 'Check it', labeled: 'Labeled ✓' }[f.status] || 'Check it';
     }
     switch (f.category) {
-      case 'LEAKAGE': return /partly/.test(f.note || '') ? 'Partly redacted' : /another/.test(f.note || '') ? 'Leaked elsewhere' : 'Not redacted';
+      case 'LEAKAGE': if (f.formatKept) return f.formatKept === 'email' ? 'Scrubbed, still an email' : f.formatKept === 'ifsc' ? 'Scrubbed, still an IFSC' : 'Scrubbed, still a phone';
+        return /partly/.test(f.note || '') ? 'Partly redacted' : /another/.test(f.note || '') ? 'Leaked elsewhere' : 'Not redacted';
       case 'OVER_REDACTED': return f.knownName ? 'Over-scrubbing' : 'Changed — PII?';
       case 'UNSURE': return 'Possible PII';
       case 'INCOHERENT': return 'Inconsistent';

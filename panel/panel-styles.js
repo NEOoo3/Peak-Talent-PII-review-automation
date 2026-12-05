@@ -412,7 +412,7 @@ li.item.current { background: var(--surface-hover); box-shadow: inset 3px 0 0 va
 
 /* controls: translucent, brighten on hover */
 .btn, .vbtn, .chip, .bucket, .toggle, .mini, .tbtn, .icon-btn:hover, .search, .label-filter {
-  background: var(--control); border-color: var(--line); transition: all .2s ease;
+  background: var(--control); border-color: var(--line);
 }
 .btn:hover, .vbtn:hover, .chip:hover, .bucket:hover, .toggle:hover, .mini:hover, .tbtn:hover {
   background: var(--control-hover); border-color: var(--line-strong);
@@ -453,6 +453,98 @@ li.item.current { background: var(--surface-hover); box-shadow: inset 3px 0 0 va
 }
 .launcher-fill:hover { background: rgba(32, 32, 46, .82); }
 .launcher:focus-visible, .launcher-fill:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+
+/* ---------- speed: the panel must never slow the page
+   A full-height blur is re-painted whenever the page underneath changes (the PeakTalent Auditor repaints it
+   constantly): a lighter blur over a more opaque glass looks the same and costs far less. Rows off screen
+   are not laid out at all (content-visibility), and transitions name their properties instead of "all". */
+.panel { --glass: rgba(255, 255, 255, .88); -webkit-backdrop-filter: blur(10px) saturate(140%); backdrop-filter: blur(10px) saturate(140%); contain: layout paint style; }
+@media (prefers-color-scheme: dark) { .panel { --glass: rgba(18, 19, 27, .9); } }
+.body { contain: content; overscroll-behavior: contain; }
+li.item { content-visibility: auto; contain-intrinsic-size: auto 76px; }
+.btn, .vbtn, .chip, .bucket, .toggle, .mini, .tbtn, .icon-btn, .search, .label-filter, .seg,
+li.item, details.section > summary {
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease, transform .08s ease, opacity .15s ease;
+}
+
+/* ---------- polish */
+/* header: a soft top light so the glass reads as a surface */
+header { background: linear-gradient(180deg, rgba(255, 255, 255, .35), rgba(255, 255, 255, 0)); }
+@media (prefers-color-scheme: dark) { header { background: linear-gradient(180deg, rgba(255, 255, 255, .05), rgba(255, 255, 255, 0)); } }
+.btn:active, .vbtn:active, .mini:active, .tbtn:active, .bucket:active, .toggle:active { transform: scale(.96); }
+
+/* sections: calmer cards with a clear count */
+details.section { border-radius: 14px; }
+details.section > summary { padding: 10px 13px; font-size: 13px; letter-spacing: -.005em; }
+.count { min-width: 26px; text-align: center; font-weight: 700; color: var(--fg); }
+.cat-IDENTIFIED ~ .count, .cat-REDACTED_OK ~ .count { color: var(--muted); }
+
+/* label groups carry their label's colour: a strip on the left, the dot, a soft tint when open */
+.grp { position: relative; }
+.grp::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--lc, transparent); }
+.grp-head { padding: 7px 9px 7px 13px; }
+.grp.open > .grp-head { background: var(--bg2); background: color-mix(in srgb, var(--lc, transparent) 9%, transparent); }
+.grp-name { letter-spacing: -.005em; }
+.grp-count { padding: 1px 7px; border-radius: 999px; background: var(--bg2); color: var(--muted); }
+.grp ul.items li.item { padding-left: 26px; }
+
+/* rows: room to breathe, the value first, the status as a quiet pill */
+li.item { padding: 10px 13px; }
+.line1 { gap: 8px; }
+.line1 .quote, .line1 .item-main .quote { font-size: 12.5px; }
+.status-chip { padding: 1px 8px; border-radius: 999px; background: var(--bg2); font-size: 10.5px; font-weight: 600; letter-spacing: .01em; }
+.item-actions { gap: 5px; margin-top: 7px; }
+.lbl .dot, .grp-head .dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--lc, transparent) 22%, transparent); }
+
+/* Fill: the one action that changes the page — tinted with the label's colour, a dot in front */
+.mini.fill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px 3px 9px; color: var(--fg); font-weight: 700;
+  border-color: var(--line-strong); background: var(--control);
+  background: color-mix(in srgb, var(--lc, var(--fg)) 13%, var(--control)); }
+.mini.fill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--lc, var(--fg)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lc, var(--fg)) 25%, transparent); }
+.mini.fill:hover { border-color: var(--lc, var(--line-strong)); background: color-mix(in srgb, var(--lc, var(--fg)) 22%, var(--control-hover)); color: var(--fg); }
+.mini.fill:disabled { background: transparent; border-style: dashed; color: var(--muted); }
+.mini.fill:disabled::before { display: none; }
+
+/* answer buttons: the assistant's pick is a dashed outline, the chosen one the ink */
+.vbtn { padding: 3px 12px; }
+
+/* "Changed by you": set apart, dashed, so a mistaken answer is easy to find again */
+details.section.changed-sec { border: 1px dashed var(--line-strong); }
+details.section.changed-sec > summary span:first-of-type::after { content: " ↺"; color: var(--muted); font-weight: 600; }
+li.item.changed .status-chip { background: transparent; border: 1px solid var(--line-strong); color: var(--fg); }
+
+/* Remove: takes Auto-Fill's own labels off the page again — quiet until asked, red when armed */
+.mini.remove { color: var(--muted); border-style: dashed; }
+.mini.remove:hover { color: #d93025; border-color: #d93025; border-style: solid; background: rgba(217, 48, 37, .08); }
+.mini.remove.armed { color: #fff; background: #d93025; border-color: #d93025; border-style: solid; animation: piira-in .14s ease-out; }
+.mini.remove:disabled { opacity: .6; cursor: default; }
+.auto-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line);
+  background: var(--bg2); font-size: 11.5px; color: var(--muted); }
+.auto-bar-text { flex: 1; min-width: 0; }
+.auto-bar-text b { color: var(--fg); font-variant-numeric: tabular-nums; }
+
+/* Fix: change a wrong label to the right one — an arrow pill tinted with the target label's colour */
+.mini.fix { color: var(--fg); font-weight: 700; border-color: var(--lc, var(--line-strong));
+  background: var(--control); background: color-mix(in srgb, var(--lc, var(--fg)) 12%, var(--control)); }
+.mini.fix:hover { background: color-mix(in srgb, var(--lc, var(--fg)) 24%, var(--control-hover)); color: var(--fg); }
+.mini.fix.armed { color: var(--on-grad); background: var(--grad); border-color: transparent; box-shadow: var(--glow); animation: piira-in .14s ease-out; }
+.mini.fix:disabled { opacity: .6; cursor: default; }
+.fix-bar { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 9px 12px; border: 1px solid var(--line-strong);
+  border-radius: 12px; background: var(--surface); font-size: 12px; color: var(--muted); animation: piira-in .16s ease-out; }
+.fix-bar-text { flex: 1; min-width: 0; }
+.fix-bar-text b { color: var(--fg); font-variant-numeric: tabular-nums; }
+
+/* a skipped large document */
+.large-card { margin-top: 14px; padding: 16px 14px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); text-align: left; }
+.large-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; background: #d93025; color: #fff; font-size: 11px; font-weight: 800; letter-spacing: .08em; }
+.large-title { margin-top: 10px; font-size: 15px; font-weight: 750; letter-spacing: -.01em; }
+.large-sub { margin-top: 2px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.large-text { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.large-card .task-reason { margin-top: 10px; }
+
+/* launcher: a touch more lift, and the count pops */
+.launcher, .launcher-fill { box-shadow: 0 10px 28px rgba(0, 0, 0, .22), inset 0 1px 0 rgba(255, 255, 255, .25); }
+.launcher-count { font-weight: 800; }
 
 /* solid fallbacks */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {

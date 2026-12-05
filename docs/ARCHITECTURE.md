@@ -12,7 +12,7 @@ The extension is a Chrome Manifest V3 extension with no build step and no runtim
 
 | Context | Files | Responsibility |
 |---|---|---|
-| **Content scripts** (isolated world of the review page) | `manifest.json` → `content_scripts` (81 classic scripts) | Reads the documents, runs the analysis, renders the panel and highlights, drives Auto-Fill |
+| **Content scripts** (isolated world of the review page) | `manifest.json` → `content_scripts` (83 classic scripts) | Reads the documents, runs the analysis, renders the panel and highlights, drives Auto-Fill |
 | **Offscreen document** (extension origin, hidden) | `offscreen/` | Hosts the detection engine for large documents and the GLiNER model (onnxruntime-web, WASM, multi-threaded) |
 | **Service worker** (extension origin) | `background.js`, `sw/` | Opens the offscreen page, owns IndexedDB (learning memory), runs optional team sync |
 | **Options page** | `options/` | Model, highlights and team-sync settings |

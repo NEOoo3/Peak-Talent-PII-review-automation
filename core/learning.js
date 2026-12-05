@@ -492,7 +492,12 @@
       if (r) {
         const via = r.team ? 'team' : 'memory';
         if (r.l === NOT_PII) { st.dropped++; continue; }
-        if (r.l !== d.label) {
+        // A family label remembered for a value the detectors type exactly ("IP Address" for an IPv6 address on the
+        // Golden set): the specific label stays, the answer only confirms it is PII.
+        // Phone numbers: which phone label is decided by the number itself (+91, another +code, none), not by memory.
+        const phones = P.baseLabel && P.baseLabel(r.l) === 'Contact Number' && P.baseLabel(d.label) === 'Contact Number';
+        const familyOnly = phones || (r.l !== d.label && P.baseLabel && P.baseLabel(d.label) === r.l);
+        if (r.l !== d.label && !familyOnly) {
           st.relabeled++;
           out.push({ ...d, label: r.l, type: r.l, confidence: Math.max(d.confidence || 0, 0.95), source: r.team ? 'team' : 'learned', learned: { via, from: d.label } });
         } else {

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "PII Review Automation - Monoceros",
-  "version": "2.12.0",
-  "version_name": "2.12.0 Monoceros - Keep Means Keep",
+  "name": "PII Review Automation - Volans",
+  "version": "2.21.0",
+  "version_name": "2.21.0 Volans - Light on Big Files",
   "description": "Automates PII annotation review on Peak Talent: finds missed, wrong and over-scrubbed PII and labels it for you.",
   "minimum_chrome_version": "105",
   "icons": {
@@ -57,6 +57,7 @@
         "core/ext-client.js",
         "core/cloud-share.js",
         "selectors.js",
+        "core/coexist.js",
         "core/labels.js",
         "core/util.js",
         "core/known-names.js",
@@ -131,6 +132,7 @@
         "panel/panel.js",
         "panel/picker.js",
         "page/url-rules.js",
+        "core/format-rules.js",
         "page/site-labeler.js",
         "page/site-observer.js",
         "content.js"

@@ -171,7 +171,9 @@
   // The guide's credential types with no Golden label take the nearest one: a card reference ("card_1NqX…") is a
   // Payment Card Number, an SSH public key a Generic API Key. VPC, cloud account, invocation and transaction IDs
   // have no nearer label than Credentials.
-  const GOLDEN_FALLBACK = { 'Contact Number': 'International Phone Number', 'Account Number': 'Bank Account Number',
+  // A phone number with no country code stays Contact Number (the reviewers' rule): only +91 makes it an Indian
+  // Mobile Number and another +code an International Phone Number (core/engine.js, phoneLabel).
+  const GOLDEN_FALLBACK = { 'Account Number': 'Bank Account Number',
     'Card ID': 'Payment Card Number', 'SSH Key': 'Generic API Key' };
   // The PII type list's own names ("pan_business", "titulo_eleitor"…), for sites that label with them.
   P.TYPE_KEYS = {
